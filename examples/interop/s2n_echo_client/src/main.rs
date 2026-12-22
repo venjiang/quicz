@@ -38,10 +38,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         usage();
     }
 
-    // rustls provider: ensures X25519 key share support (s2n-tls on macOS
-    // may not include X25519 in its default curve list). The
-    // `provider-tls-rustls` feature makes this the default provider.
-    //
     // NOTE: with_certificate() treats `&[u8]`/`Vec<u8>` input as DER without
     // parsing; PEM input must go through the `&str`/`String` impl.
     let ca_pem = std::fs::read_to_string(&args[2])?;

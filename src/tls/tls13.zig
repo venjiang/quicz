@@ -2144,7 +2144,9 @@ const cipher_aes_128_gcm_sha256: u16 = 0x1301;
 const cipher_chacha20_poly1305_sha256: u16 = 0x1303;
 const group_x25519: u16 = 0x001D;
 const group_secp256r1: u16 = 0x0017;
+const group_secp384r1: u16 = 0x0018;
 const P256 = crypto.ecc.P256;
+const P384 = crypto.ecc.P384;
 const legacy_version_tls_1_2: u16 = 0x0303;
 const version_tls_1_3: u16 = 0x0304;
 const hello_retry_request_random = [_]u8{
@@ -2703,7 +2705,7 @@ fn clientHelloSupportedGroupsContains(extensions: []const u8, group: u16) ?bool 
         if (ext_type != @backingInt(ExtType.supported_groups)) continue;
         if (ext_len < 2) return null;
         const groups_len = readU16(ext[0..2]);
-        if (groups_len == 0 or 2 + groups_len != ext_len or groups_len % 2 != 0) return null;
+        if (groups_len == 0 or groups_len != ext_len - 2 or groups_len % 2 != 0) return null;
         var group_pos: usize = 2;
         while (group_pos + 2 <= ext_len) : (group_pos += 2) {
             if (readU16(ext[group_pos..]) == group) return true;
@@ -2726,7 +2728,7 @@ fn clientHelloSupportedGroupIndex(extensions: []const u8, group: u16) ?usize {
         if (ext_type != @backingInt(ExtType.supported_groups)) continue;
         if (ext_len < 2) return null;
         const groups_len = readU16(ext[0..2]);
-        if (groups_len == 0 or 2 + groups_len != ext_len or groups_len % 2 != 0) return null;
+        if (groups_len == 0 or groups_len != ext_len - 2 or groups_len % 2 != 0) return null;
         var group_pos: usize = 2;
         var index: usize = 0;
         while (group_pos + 2 <= ext_len) : ({
@@ -2790,13 +2792,14 @@ pub const Tls13Handshake = struct {
     key_schedule: KeySchedule,
     config: TlsConfig,
 
-    // X25519 key exchange
+    // Ephemeral key exchange
     x25519_secret: [32]u8 = undefined,
     x25519_public: [32]u8 = undefined,
     peer_x25519_public: [32]u8 = undefined,
     p256_secret: [32]u8 = undefined,
     p256_public: [65]u8 = undefined,
     peer_p256_public: [65]u8 = undefined,
+    peer_p384_public: P384 = undefined,
     negotiated_group: u16 = group_x25519,
     peer_session_id: [32]u8 = @as([32]u8, @splat(0)),
     peer_session_id_len: u8 = 0,
@@ -3063,9 +3066,8 @@ pub const Tls13Handshake = struct {
         @memcpy(self.tp_encoded[0..tp_len], transport_params[0..tp_len]);
         self.tp_encoded_len = tp_len;
 
-        // Generate key pairs for both supported groups.
+        // The server generates a P-384 key pair on demand in serverBuildServerHello.
         self.x25519_public = generateX25519KeyPair(&self.x25519_secret);
-        self.p256_public = generateP256KeyPair(&self.p256_secret);
 
         return self;
     }
@@ -4141,7 +4143,7 @@ pub const Tls13Handshake = struct {
 
     // ─── Server-side state handlers ──────────────────────────────────
 
-    /// Parse a ClientHello: extract the X25519 key share, select ALPN, capture
+    /// Parse a ClientHello: select a key share and ALPN, capture
     /// peer QUIC transport parameters, and update the transcript
     /// (RFC 8446 §4.1.2 + RFC 9001 §8).
     fn serverProcessClientHello(self: *Tls13Handshake) HandshakeError!Action {
@@ -4224,7 +4226,6 @@ pub const Tls13Handshake = struct {
         const ext_start = pos;
         const ext_end = @min(pos + ext_total, body.len);
 
-        var have_key_share = false;
         var have_version = false;
         var have_server_name = false;
         var have_supported_groups = false;
@@ -4233,13 +4234,10 @@ pub const Tls13Handshake = struct {
         var have_quic_transport_parameters = false;
         var offered_early_data = false;
         var offered_psk = false;
-        var client_supports_x25519 = false;
-        var client_supports_secp256r1 = false;
         var client_supports_server_sig = false;
         var client_supports_psk_dhe_ke = false;
-        var parsed_peer_x25519_public: [32]u8 = undefined;
-        var parsed_peer_p256_public: [65]u8 = undefined;
-        var have_p256_key_share = false;
+        var parsed_peer_x25519_public: ?[32]u8 = null;
+        var parsed_peer_p384_public: ?P384 = null;
         var selected_alpn: [256]u8 = undefined;
         var selected_alpn_len: usize = 0;
         var offered_sni: [256]u8 = undefined;
@@ -4296,7 +4294,7 @@ pub const Tls13Handshake = struct {
                     if (el < 2) return error.DecodeError;
                     const shares_len = readU16(ext[0..2]);
                     if (shares_len == 0) return error.NoKeyShare;
-                    if (2 + shares_len != el) return error.DecodeError;
+                    if (shares_len != el - 2) return error.DecodeError;
                     var sp: usize = 2; // skip client_shares_len
                     while (sp + 4 <= el) {
                         const entry_offset = sp - 2;
@@ -4308,7 +4306,7 @@ pub const Tls13Handshake = struct {
                         if (keyShareGroupSeenBefore(ext[2..el], entry_offset, group)) return error.DecodeError;
                         if (clientHelloSupportedGroupsContains(body[ext_start..ext_end], group)) |listed| {
                             if (!listed) {
-                                if (group == group_x25519) return error.NoKeyShare;
+                                if (group == group_x25519 or group == group_secp384r1) return error.NoKeyShare;
                                 // RFC 8446 §4.2.8: ignore key shares for
                                 // groups we do not support.
                                 sp += klen;
@@ -4321,13 +4319,14 @@ pub const Tls13Handshake = struct {
                             previous_key_share_supported_group_index = group_index;
                         }
                         if (group == group_x25519) {
-                            if (klen != 32 or sp + 32 > el) return error.DecodeError;
-                            @memcpy(&parsed_peer_x25519_public, ext[sp..][0..32]);
-                            have_key_share = true;
+                            if (klen != 32) return error.DecodeError;
+                            parsed_peer_x25519_public = ext[sp..][0..32].*;
+                        } else if (group == group_secp384r1) {
+                            // RFC 8446 §4.2.8.2 requires an uncompressed SEC1 point.
+                            if (klen != 97) return error.DecodeError;
+                            parsed_peer_p384_public = P384.fromSec1(ext[sp..][0..97]) catch return error.DecodeError;
                         } else if (group == group_secp256r1) {
-                            if (klen != 65 or sp + 65 > el) return error.DecodeError;
-                            @memcpy(&parsed_peer_p256_public, ext[sp..][0..65]);
-                            have_p256_key_share = true;
+                            if (klen != 65) return error.DecodeError;
                         }
                         sp += klen;
                     }
@@ -4364,7 +4363,7 @@ pub const Tls13Handshake = struct {
                 @backingInt(ExtType.supported_groups) => {
                     if (el < 2) return error.DecodeError;
                     const groups_len = readU16(ext[0..2]);
-                    if (groups_len == 0 or 2 + groups_len != el or groups_len % 2 != 0) {
+                    if (groups_len == 0 or groups_len != el - 2 or groups_len % 2 != 0) {
                         return error.DecodeError;
                     }
                     have_supported_groups = true;
@@ -4373,11 +4372,6 @@ pub const Tls13Handshake = struct {
                         const group = readU16(ext[gp..]);
                         if (namedGroupSeenBefore(ext[2..el], gp - 2, group)) {
                             return error.DecodeError;
-                        }
-                        if (group == group_x25519) {
-                            client_supports_x25519 = true;
-                        } else if (group == group_secp256r1) {
-                            client_supports_secp256r1 = true;
                         }
                     }
                 },
@@ -4538,10 +4532,9 @@ pub const Tls13Handshake = struct {
         }
 
         if (!have_version) return error.UnsupportedVersion;
-        if (!have_key_share) return error.NoKeyShare;
+        if (parsed_peer_x25519_public == null and parsed_peer_p384_public == null) return error.NoKeyShare;
         if (!have_supported_groups) return error.MissingExtension;
         if (!have_quic_transport_parameters) return error.MissingExtension;
-        if (have_supported_groups and !client_supports_x25519 and !client_supports_secp256r1) return error.NoKeyShare;
         if (self.config.alpn.len > 0 and selected_alpn_len == 0) return error.NoApplicationProtocol;
         if (self.config.server_name != null and !have_server_name) return error.UnrecognizedName;
         // RFC 9001 §4.5: a client sending early_data without a pre_shared_key
@@ -4640,13 +4633,12 @@ pub const Tls13Handshake = struct {
         if (offered_sni_len > 0) {
             @memcpy(self.client_sni[0..offered_sni_len], offered_sni[0..offered_sni_len]);
         }
-        if (have_key_share) {
-            self.peer_x25519_public = parsed_peer_x25519_public;
+        if (parsed_peer_x25519_public) |public| {
+            self.peer_x25519_public = public;
             self.negotiated_group = group_x25519;
-        } else if (have_p256_key_share) {
-            self.peer_p256_public = parsed_peer_p256_public;
-            self.negotiated_group = group_secp256r1;
-            have_key_share = true;
+        } else {
+            self.peer_p384_public = parsed_peer_p384_public.?;
+            self.negotiated_group = group_secp384r1;
         }
         self.peer_offered_early_data = offered_early_data;
         self.peer_offered_psk = offered_psk;
@@ -4678,19 +4670,26 @@ pub const Tls13Handshake = struct {
         return ticket_age_ms <= max_age_ms;
     }
 
-    /// Build a ServerHello, complete the X25519 key exchange, and derive
+    /// Build a ServerHello, complete the key exchange, and derive
     /// handshake traffic secrets (RFC 8446 §4.1.3 + §7.1).
     fn serverBuildServerHello(self: *Tls13Handshake) HandshakeError!Action {
-        // Compute ECDHE shared secret based on negotiated group.
-        var shared: [32]u8 = undefined;
-        if (self.negotiated_group == group_secp256r1) {
-            const peer_point = P256.fromSec1(&self.peer_p256_public) catch return error.DecodeError;
-            const shared_point = peer_point.mulPublic(self.p256_secret, .big) catch return error.DecodeError;
-            const shared_uncompressed = shared_point.toUncompressedSec1();
-            @memcpy(&shared, shared_uncompressed[1..33]);
-        } else {
-            shared = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.DecodeError;
-        }
+        var shared: [48]u8 = undefined;
+        defer crypto.secureZero(u8, &shared);
+        var p384_public: [97]u8 = undefined;
+        const public_key: []const u8, const shared_len: usize = if (self.negotiated_group == group_secp384r1) p384: {
+            var seed: [EcdsaP384Sha384.KeyPair.seed_length]u8 = undefined;
+            defer crypto.secureZero(u8, &seed);
+            secureRandomBytes(&seed);
+            var pair = EcdsaP384Sha384.KeyPair.generateDeterministic(seed) catch return error.InternalError;
+            defer crypto.secureZero(u8, &pair.secret_key.bytes);
+            const point = self.peer_p384_public.mul(pair.secret_key.bytes, .big) catch return error.DecodeError;
+            shared = point.affineCoordinates().x.toBytes(.big);
+            p384_public = pair.public_key.toUncompressedSec1();
+            break :p384 .{ &p384_public, shared.len };
+        } else x25519: {
+            shared[0..32].* = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.DecodeError;
+            break :x25519 .{ &self.x25519_public, 32 };
+        };
 
         var server_random: [32]u8 = undefined;
         secureRandomBytes(&server_random);
@@ -4725,23 +4724,13 @@ pub const Tls13Handshake = struct {
         writeU16(buf[pos..], version_tls_1_3);
         pos += 2;
         // key_share (server: selected group + 2-byte key length + key)
-        if (self.negotiated_group == group_secp256r1) {
-            pos = writeExtHeader(buf, pos, @backingInt(ExtType.key_share), 2 + 2 + 65);
-            writeU16(buf[pos..], group_secp256r1);
-            pos += 2;
-            writeU16(buf[pos..], 65);
-            pos += 2;
-            @memcpy(buf[pos..][0..65], &self.p256_public);
-            pos += 65;
-        } else {
-            pos = writeExtHeader(buf, pos, @backingInt(ExtType.key_share), 2 + 2 + 32);
-            writeU16(buf[pos..], group_x25519);
-            pos += 2;
-            writeU16(buf[pos..], 32);
-            pos += 2;
-            @memcpy(buf[pos..][0..32], &self.x25519_public);
-            pos += 32;
-        }
+        pos = writeExtHeader(buf, pos, @backingInt(ExtType.key_share), 4 + public_key.len);
+        writeU16(buf[pos..], self.negotiated_group);
+        pos += 2;
+        writeU16(buf[pos..], @intCast(public_key.len));
+        pos += 2;
+        @memcpy(buf[pos..][0..public_key.len], public_key);
+        pos += public_key.len;
         if (self.psk_selected) {
             pos = writeExtHeader(buf, pos, @backingInt(ExtType.pre_shared_key), 2);
             writeU16(buf[pos..], self.psk_selected_identity);
@@ -4758,7 +4747,7 @@ pub const Tls13Handshake = struct {
         self.server_random = server_random;
         self.server_random_available = true;
         self.transcript.update(buf[0..pos]);
-        self.key_schedule.deriveHandshakeSecrets(&shared, self.transcript.current());
+        self.key_schedule.deriveHandshakeSecrets(shared[0..shared_len], self.transcript.current());
 
         self.pending_install_handshake = true;
         self.state = .server_send_encrypted_extensions;
@@ -8082,6 +8071,75 @@ test "Tls13Handshake server rejects ClientHello supported_groups without X25519"
     var server = Tls13Handshake.initServer(.{}, &[_]u8{});
     server.provideData(hello);
     try std.testing.expectError(error.NoKeyShare, server.step());
+}
+
+fn clientHelloWithP384(buf: []u8, public_key: []const u8) ![]u8 {
+    const base = try clientHelloBytes(.{}, buf);
+    const groups = try replaceClientHelloExtensionBody(buf, base.len, @backingInt(ExtType.supported_groups), &.{
+        0, 4, 0, 0x18, 0, 0x1d,
+    });
+    const empty = try replaceClientHelloExtensionBody(buf, groups.len, @backingInt(ExtType.key_share), &.{ 0, 0 });
+    return appendClientHelloKeyShareEntry(buf, empty.len, group_secp384r1, public_key);
+}
+
+test "Tls13Handshake server accepts a P-384 share without an X25519 share" {
+    const client = try EcdsaP384Sha384.KeyPair.generateDeterministic(@splat(0x42));
+    var buf: [1024]u8 = undefined;
+    const hello = try clientHelloWithP384(&buf, &client.public_key.toUncompressedSec1());
+    var server = Tls13Handshake.initServer(.{}, &.{});
+    server.provideData(hello);
+    try std.testing.expectEqual(Action._continue, try server.step());
+    const response = (try server.step()).send_data.data;
+    const share = try serverHelloExtension(response, @backingInt(ExtType.key_share));
+    const body = response[share.body_offset..][0..share.body_len];
+    try std.testing.expectEqual(group_secp384r1, readU16(body));
+    try std.testing.expectEqual(97, readU16(body[2..]));
+    const peer = try crypto.ecc.P384.fromSec1(body[4..]);
+    const shared = try peer.mul(client.secret_key.bytes, .big);
+    var expected = KeySchedule.init();
+    expected.deriveHandshakeSecrets(&shared.affineCoordinates().x.toBytes(.big), server.transcript.current());
+    try std.testing.expectEqualSlices(u8, &expected.handshake_secret, &server.key_schedule.handshake_secret);
+}
+
+test "Tls13Handshake server prefers X25519 even when P-384 comes first" {
+    var buf: [1024]u8 = undefined;
+    const base = try clientHelloWithP384(&buf, &crypto.ecc.P384.basePoint.toUncompressedSec1());
+    const public = X25519.recoverPublicKey(@splat(0x42));
+    const hello = try appendClientHelloKeyShareEntry(&buf, base.len, group_x25519, &public);
+    var server = Tls13Handshake.initServer(.{}, &.{});
+    server.provideData(hello);
+    try std.testing.expectEqual(Action._continue, try server.step());
+    const response = (try server.step()).send_data.data;
+    const share = try serverHelloExtension(response, @backingInt(ExtType.key_share));
+    try std.testing.expectEqual(group_x25519, readU16(response[share.body_offset..]));
+}
+
+test "Tls13Handshake server rejects a P-384 share missing from supported_groups" {
+    var buf: [1024]u8 = undefined;
+    const base = try clientHelloWithP384(&buf, &crypto.ecc.P384.basePoint.toUncompressedSec1());
+    const hello = try replaceClientHelloExtensionBody(&buf, base.len, @backingInt(ExtType.supported_groups), &.{ 0, 2, 0, 0x1d });
+    var server = Tls13Handshake.initServer(.{}, &.{});
+    server.provideData(hello);
+    try std.testing.expectError(error.NoKeyShare, server.step());
+    try std.testing.expect(!server.peer_tp_available);
+    try std.testing.expectEqual(HandshakeState.server_wait_client_hello, server.state);
+}
+
+test "Tls13Handshake server rejects malformed P-384 shares before committing ClientHello" {
+    var invalid: [97]u8 = @splat(0);
+    invalid[0] = 4;
+    const compressed = crypto.ecc.P384.basePoint.toCompressedSec1();
+    for ([_][]const u8{ &invalid, invalid[0..96], &compressed }) |key| {
+        var buf: [1024]u8 = undefined;
+        var server = Tls13Handshake.initServer(.{}, &.{});
+        const before = server.transcript.current();
+        server.provideData(try clientHelloWithP384(&buf, key));
+        try std.testing.expectError(error.DecodeError, server.step());
+        try std.testing.expectEqual(HandshakeState.server_wait_client_hello, server.state);
+        try std.testing.expectEqualSlices(u8, &before, &server.transcript.current());
+        try std.testing.expect(!server.peer_tp_available);
+        try std.testing.expect(!server.key_schedule.handshake_secret_derived);
+    }
 }
 
 test "Tls13Handshake server rejects invalid ClientHello X25519 public key" {
