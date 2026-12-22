@@ -10,7 +10,7 @@ endpoints, and a sans-IO core. This guide uses the top two; the lower layers
 are documented in [API Layers](api-layers.md) with a comparison to
 s2n-quic / quic-go / quinn / quiche / msquic / quic-zig.
 
-Prerequisites: Zig 0.17.0. The library uses pure Zig and has no C library dependencies.
+Use Zig 0.17.x. The library uses pure Zig and has no C library dependencies.
 
 ## 1. Add the dependency
 

@@ -4,7 +4,7 @@
 
 quicz 暴露四层 API——开箱 HTTP/3、运行时传输、TLS 端点、sans-IO 核心。本指南用最上面两层；底层见 [API 分层](api-layers.md)（含与 s2n-quic / quic-go / quinn / quiche / msquic / quic-zig 对照）。
 
-前置：Zig 0.17.0。库使用纯 Zig，没有 C 库依赖。
+前置：Zig 0.17.x。库使用纯 Zig，没有 C 库依赖。
 
 ## 1. 添加依赖
 

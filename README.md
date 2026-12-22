@@ -161,9 +161,8 @@ Full details: [docs/en/benchmark.md](docs/en/benchmark.md)
 
 ## Building
 
-Requires **Zig 0.17.0**. If your default `zig` command uses another version,
-invoke your 0.17.0 executable instead. For example, use `zig17 build` or
-`make ZIG=zig17` when that executable is named `zig17`.
+Use **Zig 0.17.x**. The default version for development and CI is in `.zigversion`.
+If you installed Zig 0.17 as `zig17`, run `zig17 build` or `make ZIG=zig17`.
 
 For iOS `mobile-static` builds, the build applies a temporary compatibility
 fix to `std.Io.Threaded.processReplace` in a cache-local standard library copy.

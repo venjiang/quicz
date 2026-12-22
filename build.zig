@@ -2,16 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Translator = @import("translate_c").Translator;
 
-const required_zig_version = "0.17.0";
-
 // Build script for the current Zig stable template.
 // - Builds the current example executables.
 // - Uses src/lib.zig as a shared module imported by both executables.
 pub fn build(b: *std.Build) void {
-    // Keep build semantics tied to the Zig version this repository is tested with.
     comptime {
-        if (!std.mem.eql(u8, builtin.zig_version_string, required_zig_version)) {
-            @compileError("quicz requires Zig " ++ required_zig_version ++ "; found " ++ builtin.zig_version_string);
+        const version = builtin.zig_version;
+        if (version.major != 0 or version.minor != 17) {
+            @compileError("quicz requires Zig 0.17.x; found " ++ builtin.zig_version_string);
         }
     }
 
@@ -84,7 +82,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const mobile_zig_lib: ?std.Build.LazyPath = if (target.result.os.tag == .ios) blk: {
-        // Zig 0.17.0 routes iOS process replacement through unsupported spawning.
+        // Zig 0.17 routes iOS process replacement through unsupported spawning.
         // Keep the POSIX path in a build-local copy, without changing the installed standard library.
         const patch_threaded = b.addSystemCommand(&.{
             "sed",

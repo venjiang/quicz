@@ -6,6 +6,7 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/quicz-toolchain-test.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT HUP INT TERM
 mkdir -p "$fixture/bin" "$fixture/scripts" "$fixture/toolchain" "$fixture/state"
+cp "$root/.zigversion" "$fixture/"
 cp "$root/scripts/run_bench_suite.sh" "$root/scripts/run_arm64_linux_check.sh" "$fixture/scripts/"
 
 cat > "$fixture/bin/tool" <<'TOOL'
@@ -91,7 +92,7 @@ fi
 container_status=0
 ZIG_AARCH64_LINUX_DIR="$fixture/toolchain" bash "$fixture/scripts/run_arm64_linux_check.sh" test > "$fixture/container.log" 2>&1 || container_status=$?
 if [ "$container_status" -eq 0 ] &&
-    [ "$(cat "$fixture/state/container")" = quicz-linux-arm64-zig-0.17.0 ]; then
+    [ "$(cat "$fixture/state/container")" = "quicz-linux-arm64-zig-$(cat "$fixture/.zigversion")" ]; then
     ZIG_AARCH64_LINUX_DIR="$fixture/toolchain" bash "$fixture/scripts/run_arm64_linux_check.sh" test >> "$fixture/container.log" 2>&1
     if [ "$(grep -c '^docker run ' "$fixture/state/commands")" -eq 1 ]; then
         echo 'PASS: versioned container preserves the legacy container and supports reuse'

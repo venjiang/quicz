@@ -11,11 +11,13 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Zig 0.17.0
+      - name: Install Zig
         run: |
-          curl -L https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz -o zig.tar.xz
+          version=$(cat .zigversion)
+          dir="zig-aarch64-macos-$version"
+          curl -fL "https://ziglang.org/download/$version/$dir.tar.xz" -o zig.tar.xz
           tar -xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-0.17.0" >> $GITHUB_PATH
+          echo "$PWD/$dir" >> "$GITHUB_PATH"
       - name: Unit tests
         run: zig build test --summary all
       - name: CLI unit tests
@@ -37,11 +39,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Zig 0.17.0
+      - name: Install Zig
         run: |
-          curl -L https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o zig.tar.xz
+          version=$(cat .zigversion)
+          dir="zig-x86_64-linux-$version"
+          curl -fL "https://ziglang.org/download/$version/$dir.tar.xz" -o zig.tar.xz
           tar -xf zig.tar.xz
-          echo "$PWD/zig-x86_64-linux-0.17.0" >> $GITHUB_PATH
+          echo "$PWD/$dir" >> "$GITHUB_PATH"
       # Build the four QUIC and HTTP/3 client/server binaries and the
       # external tools (quic-go / quiche / s2n-quic servers and echo clients).
       # Cargo builds of quiche/s2n take a few minutes; this job is separate so
@@ -89,11 +93,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Zig 0.17.0
+      - name: Install Zig
         run: |
-          curl -L https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o zig.tar.xz
+          version=$(cat .zigversion)
+          dir="zig-x86_64-linux-$version"
+          curl -fL "https://ziglang.org/download/$version/$dir.tar.xz" -o zig.tar.xz
           tar -xf zig.tar.xz
-          echo "$PWD/zig-x86_64-linux-0.17.0" >> $GITHUB_PATH
+          echo "$PWD/$dir" >> "$GITHUB_PATH"
       # One run step compiles the library and the cross-platform examples and
       # then exercises a real handshake + HTTP/3 + QPACK round trip on Linux.
       # macOS-only benchmarks and the OpenSSL-3.4 probe adapters are not built

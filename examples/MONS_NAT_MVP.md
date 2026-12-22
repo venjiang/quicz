@@ -8,7 +8,7 @@ keep receiving Host-initiated data after a proxy changes its upstream UDP
 source port. The proxy must discard replies addressed to the retired port.
 
 Both probe scripts use `zig-0.16.0` for the pinned baseline and `zig` for the current checkout.
-Set `ZIG_016` and `ZIG` to override the paths to Zig 0.16.0 and 0.17.0, respectively.
+Set `ZIG_016` and `ZIG` to override the paths to Zig 0.16.0 and 0.17.x, respectively.
 Run the loopback probe with `bash scripts/run_mons_nat_mvp.sh`.
 
 The probe prints each phase and its observed path. A successful echo during
