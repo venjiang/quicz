@@ -21,10 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir "$result/baseline"
-git --no-lazy-fetch archive 7beeffa2728b77165be7f99ec3a33a79ec57ab89 | tar -xf - -C "$result/baseline"
-zig build build-mons-nat-mvp -Dmvp-quicz-source="$result/baseline" --prefix "$result/baseline-bin" > "$result/build-baseline.log" 2>&1
-zig build build-mons-nat-mvp --prefix "$result/probe-bin" > "$result/build-probe.log" 2>&1
+bash scripts/build_mons_nat_mvp.sh "$result"
 ssh-keygen -q -t ed25519 -N '' -f "$result/host-key"
 ssh-keygen -q -t ed25519 -N '' -f "$result/client-key"
 port=$((40000 + RANDOM % 20000))

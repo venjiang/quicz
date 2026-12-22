@@ -99,6 +99,7 @@ pub const SentPacket = struct {
     crypto_frame: ?PendingCryptoFrame = null,
     reset_stream_frame: ?frame.ResetStreamFrame = null,
     stop_sending_frame: ?frame.StopSendingFrame = null,
+    handshake_done: bool = false,
 
     /// Return recovery ownership from the serving-path mark and packet epoch.
     pub fn isOnRecoveryPath(self: SentPacket, first_packet_number: u64) bool {

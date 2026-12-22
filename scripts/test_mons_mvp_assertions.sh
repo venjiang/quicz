@@ -95,12 +95,12 @@ check() {
 check accept nat-timeout-clean nat-case.sh ''
 check reject nat-timeout-pass nat-case.sh 'MVP PASS mode=rebind'
 check accept nat-blackhole-clean nat-blackhole-case.sh ''
-check reject nat-blackhole-commit nat-blackhole-case.sh 'MVP natural_commit connection=1'
+check reject nat-blackhole-commit nat-blackhole-case.sh 'path migration committed connection=1 remote_port=4567'
 check accept ssh-blackhole-clean ssh-case.sh ''
 check reject ssh-push ssh-case.sh 'MONS_PUSH_review:123:/dev/ttys001'
 check reject ssh-verified ssh-case.sh 'MVP SSH transport_verified'
-check reject ssh-commit ssh-case.sh 'MVP natural_commit connection=1'
-check reject ssh-combined ssh-case.sh $'MONS_PUSH_review:123:/dev/ttys001\nMVP SSH transport_verified\nMVP natural_commit connection=1'
+check reject ssh-commit ssh-case.sh 'path migration committed connection=1 remote_port=4567'
+check reject ssh-combined ssh-case.sh $'MONS_PUSH_review:123:/dev/ttys001\nMVP SSH transport_verified\npath migration committed connection=1 remote_port=4567'
 check accept ssh-rebind-clean ssh-case.sh '' ssh_rebind
 check reject builder-missing-both builder-case.sh '' missing-both
 check reject builder-missing-framework builder-case.sh '' missing-framework

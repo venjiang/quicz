@@ -6,12 +6,7 @@ result=${MONS_NAT_MVP_OUTPUT:-$(mktemp -d /private/tmp/mons-nat-mvp.XXXXXX)}
 case "$result" in /private/tmp/mons-nat-mvp.*) ;; *) echo 'Use a disposable /private/tmp/mons-nat-mvp.* output directory' >&2; exit 2 ;; esac
 mkdir -p "$result"
 printf 'MVP output: %s\n' "$result"
-if [[ ! -d "$result/baseline" ]]; then
-    mkdir "$result/baseline"
-    git --no-lazy-fetch archive 7beeffa2728b77165be7f99ec3a33a79ec57ab89 | tar -xf - -C "$result/baseline"
-fi
-zig build build-mons-nat-mvp -Dmvp-quicz-source="$result/baseline" --prefix "$result/baseline-bin" >"$result/build-baseline.log" 2>&1
-zig build build-mons-nat-mvp --prefix "$result/probe-bin" >"$result/build-probe.log" 2>&1
+bash scripts/build_mons_nat_mvp.sh "$result"
 
 run_case() {
     local binary=$1 mode=$2 log=$3 expected=$4 status
@@ -41,10 +36,11 @@ run_case "$result/probe-bin/bin/mons-nat-mvp" control "$result/probe-control.log
 for round in 1 2 3 4 5; do
     log="$result/probe-rebind-$round.log"
     run_case "$result/probe-bin/bin/mons-nat-mvp" rebind "$log" success
-    grep -Fq 'MVP natural_commit' "$log"
-    grep -Fq 'input_cid_matches_record=true' "$log"
+    new_port=$(sed -nE 's/.*MVP control_pass .*new_port=([0-9]+)$/\1/p' "$log")
+    [[ $new_port =~ ^[0-9]+$ ]]
+    grep -Eq 'cid_checks=[1-9][0-9]* cid_match=true$' "$log"
     grep -Fq 'old_during_push=0' "$log"
-    commit_line=$(grep -n -m 1 'MVP natural_commit' "$log" | cut -d: -f1)
+    commit_line=$(grep -n -m 1 "path migration committed .*remote_port=$new_port$" "$log" | cut -d: -f1)
     push_line=$(grep -n -m 1 'MVP host_push_begin' "$log" | cut -d: -f1)
     [[ $commit_line -lt $push_line ]]
 done
@@ -52,7 +48,7 @@ run_case "$result/probe-bin/bin/mons-nat-mvp" loss "$result/probe-loss.log" succ
 grep -Fq 'dropped_replacement=1' "$result/probe-loss.log"
 grep -Fq 'old_during_push=0' "$result/probe-loss.log"
 run_case "$result/probe-bin/bin/mons-nat-mvp" blackhole "$result/probe-blackhole.log" timeout
-if grep -Fq 'MVP natural_commit' "$result/probe-blackhole.log"; then
+if grep -Fq 'path migration committed' "$result/probe-blackhole.log"; then
     printf 'Unexpected path commit in blocked-path log: %s\n' "$result/probe-blackhole.log" >&2
     exit 1
 fi
