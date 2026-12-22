@@ -534,7 +534,8 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             const local_address = Family.fromIp(socket.address) orelse return error.UnsupportedClientSocketFamily;
             if (Path == endpoint.Udp6Tuple and std.mem.allEqual(u8, &local_address.octets, 0))
                 return error.ExplicitIPv6LocalAddressRequired;
-            enlargeSocketReceiveBuffer(socket.handle);
+            // Windows uses the default socket buffers.
+            if (builtin.os.tag != .windows) enlargeSocketReceiveBuffer(socket.handle);
             const remote_address = if (Path == endpoint.Udp4Tuple)
                 endpoint.Udp4Address.init(config.server_host, config.server_port)
             else

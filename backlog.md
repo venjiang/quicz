@@ -111,7 +111,9 @@ ACK 修复后的三次 Fastly 直连均完成连接，其中两次 HTTP/3 200，
 本次未修改协议代码。Fastly 不再作为默认必过目标，但其原有超时记录保留，不能据此宣称故障已修复。
 
 候选站点 `quic.nginx.org` 的独立 curl 请求返回 HTTP/3 200，Quicz 在握手阶段返回 `CryptoError`。
-该差异仍待定位，不属于本次替换目标已完成的验证范围，也不能据此认定为 Zig 0.17 回归。
+On December 22, 2026, the investigation of [#3](https://github.com/venjiang/quicz/issues/3) confirmed that the client rejected the server's `supported_groups` extension in `EncryptedExtensions`.
+After the fix, both `probe` and `h3` returned HTTP/3 200 from `quic.nginx.org` with the Zig 0.17.0 macOS arm64 `fast` build.
+Both commands used `/etc/ssl/cert.pem` for certificate verification. The probe reported no fallback.
 Google 及 LiteSpeed 的 4433 测试端口在独立 curl 和 Quicz 探测中均未通过，未选为默认目标。
 
 ### CLI TCP TLS 错误终止

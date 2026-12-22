@@ -1562,7 +1562,8 @@ pub fn ServerForTuple(comptime Path: type) type {
             const bound_address = Family.fromIp(socket.address) orelse return error.UnsupportedServerSocketFamily;
             if (Path == endpoint.Udp6Tuple and std.mem.allEqual(u8, &bound_address.octets, 0))
                 return error.ExplicitIPv6LocalAddressRequired;
-            enlargeSocketReceiveBuffer(socket.handle);
+            // Windows uses the default socket buffers.
+            if (builtin.os.tag != .windows) enlargeSocketReceiveBuffer(socket.handle);
             const route_capacity = std.math.mul(
                 usize,
                 config.max_connections,

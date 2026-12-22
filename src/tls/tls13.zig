@@ -432,7 +432,30 @@ pub fn secureRandomBytes(buf: []u8) void {
         .serenity,
         => std.c.arc4random_buf(buf.ptr, buf.len),
         .linux => secureRandomBytesLinux(buf),
+        .windows => secureRandomBytesWindows(buf),
         else => @compileError("secureRandomBytes: unsupported OS"),
+    }
+}
+
+fn secureRandomBytesWindows(buf: []u8) void {
+    const bcrypt = struct {
+        extern "bcrypt" fn BCryptGenRandom(
+            algorithm: ?*anyopaque,
+            buffer: [*]u8,
+            length: u32,
+            flags: u32,
+        ) callconv(.winapi) std.os.windows.NTSTATUS;
+
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002;
+    };
+
+    var remaining = buf;
+    while (remaining.len > 0) {
+        const len: u32 = @intCast(@min(remaining.len, std.math.maxInt(u32)));
+        if (bcrypt.BCryptGenRandom(null, remaining.ptr, len, bcrypt.BCRYPT_USE_SYSTEM_PREFERRED_RNG) != .SUCCESS) {
+            @panic("secureRandomBytes: Windows BCryptGenRandom failed");
+        }
+        remaining = remaining[len..];
     }
 }
 
@@ -3714,6 +3737,15 @@ pub const Tls13Handshake = struct {
                     // RFC 8446 §4.2: server echoes SNI acceptance; empty body.
                     if (self.config.server_name == null) return error.DecodeError;
                 },
+                @backingInt(ExtType.supported_groups) => {
+                    // RFC 8446 §4.2.7: this list describes the server's
+                    // preferences for future connections.
+                    if (el < 2) return error.DecodeError;
+                    const groups_len = readU16(ext[0..2]);
+                    if (groups_len == 0 or groups_len != el - 2 or groups_len % 2 != 0) {
+                        return error.DecodeError;
+                    }
+                },
                 else => return error.DecodeError,
             }
         }
@@ -6683,6 +6715,45 @@ test "Tls13Handshake client rejects duplicate known EncryptedExtensions extensio
     );
     hs.provideData(encrypted_extensions);
     try std.testing.expectError(error.DecodeError, hs.step());
+}
+
+test "Tls13Handshake client accepts EncryptedExtensions supported_groups" {
+    var hs = Tls13Handshake.initClient(.{}, &[_]u8{});
+    _ = try hs.step();
+
+    var server_secret: [32]u8 = undefined;
+    secureRandomBytes(&server_secret);
+    const server_public = X25519.recoverPublicKey(server_secret);
+    var sh_buf: [128]u8 = undefined;
+    hs.provideData(sh_buf[0..buildServerHello(&sh_buf, server_public, cipher_aes_128_gcm_sha256, true, true)]);
+    _ = try hs.step();
+    _ = try hs.step();
+
+    var ee_buf: [256]u8 = undefined;
+    const base_len = buildEncryptedExtensions(&ee_buf, "", &[_]u8{});
+    const groups = [_]u8{ 0, 6, 0, 29, 0, 23, 0, 24 };
+    const extensions = try appendEncryptedExtensionsRawExtension(&ee_buf, base_len, @backingInt(ExtType.supported_groups), &groups);
+    hs.provideData(extensions);
+
+    try std.testing.expectEqual(Action._continue, try hs.step());
+    try std.testing.expectEqual(HandshakeState.client_wait_certificate_or_request, hs.state);
+}
+
+test "Tls13Handshake client rejects oversized EncryptedExtensions supported_groups length" {
+    var hs = Tls13Handshake.initClient(.{}, &[_]u8{});
+    hs.state = .client_wait_encrypted_extensions;
+
+    var ee_buf: [256]u8 = undefined;
+    const base_len = buildEncryptedExtensions(&ee_buf, "", &[_]u8{});
+    var groups: [2]u8 = undefined;
+    writeU16(&groups, std.math.maxInt(u16) - 1);
+    const extensions = try appendEncryptedExtensionsRawExtension(&ee_buf, base_len, @backingInt(ExtType.supported_groups), &groups);
+    hs.provideData(extensions);
+
+    try std.testing.expectError(error.DecodeError, hs.step());
+    try std.testing.expectEqual(HandshakeState.client_wait_encrypted_extensions, hs.state);
+    try std.testing.expect(!hs.server_encrypted_extensions_processed);
+    try std.testing.expect(!hs.peer_tp_available);
 }
 
 test "Tls13Handshake client rejects unrequested EncryptedExtensions extension" {
