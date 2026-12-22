@@ -365,7 +365,8 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             const local_address = Family.fromIp(socket.address) orelse return error.UnsupportedClientSocketFamily;
             if (Path == endpoint.Udp6Tuple and std.mem.allEqual(u8, &local_address.octets, 0))
                 return error.ExplicitIPv6LocalAddressRequired;
-            enlargeSocketReceiveBuffer(socket.handle);
+            // Windows uses the default socket buffers.
+            if (builtin.os.tag != .windows) enlargeSocketReceiveBuffer(socket.handle);
             const remote_address = if (Path == endpoint.Udp4Tuple)
                 endpoint.Udp4Address.init(config.server_host, config.server_port)
             else
@@ -846,7 +847,11 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             const allocator = self.allocator;
             var recv_buf: [max_datagram_size]u8 = undefined;
             while (!@atomicLoad(bool, &self.stopping, .acquire)) {
-                const received = self.socket.receiveTimeout(io, &recv_buf, .none) catch |err| switch (err) {
+                // Zig 0.16 Threaded on Windows cannot batch UDP receives, even without a timeout.
+                const received = (if (builtin.os.tag == .windows)
+                    self.socket.receive(io, &recv_buf)
+                else
+                    self.socket.receiveTimeout(io, &recv_buf, .none)) catch |err| switch (err) {
                     error.Canceled => return,
                     else => {
                         if (@atomicLoad(bool, &self.stopping, .acquire)) return;
