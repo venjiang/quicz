@@ -281,40 +281,60 @@ test "peer learning cannot combine sources or reuse the original challenge" {
     try std.testing.expect(check.attempt.diagnostics.probe_sends <= 6);
 }
 
+// Keep deadline assertions independent of wall-clock scheduling while all
+// authenticated probe/challenge bytes still travel over real loopback sockets.
+const DeadlineTestIo = struct {
+    base: std.Io,
+    host: std.Io.net.Socket,
+    learned: std.Io.net.Socket,
+    logical_ns: i96 = 0,
+    packet_queued: bool = false,
+    packet_received: bool = false,
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        std.debug.assert(clock == .awake);
+        return .{ .nanoseconds = self.logical_ns };
+    }
+
+    fn randomSecure(userdata: ?*anyopaque, output: []u8) std.Io.RandomSecureError!void {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        return self.base.vtable.randomSecure(self.base.userdata, output);
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        const result = try self.base.operate(operation);
+        if (!self.packet_queued and result == .net_send and result.net_send[0] == null and result.net_send[1] > 0) {
+            const probe = wire.encode(@splat(0x42), .{ .kind = .probe, .attempt_id = @splat(0x11), .nonce = @splat(0xb2) });
+            self.learned.send(self.base, &self.host.address, &probe) catch |err| return .{ .net_send = .{ err, 0 } };
+            self.packet_queued = true;
+        }
+        return result;
+    }
+
+    fn receive(userdata: ?*anyopaque, batch: *std.Io.Batch, timeout: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        std.debug.assert(timeout == .deadline and timeout.deadline.clock == .awake);
+        const deadline_ns = timeout.deadline.raw.nanoseconds;
+        const delivery_ns = 250 * std.time.ns_per_ms;
+        if (!self.packet_received and delivery_ns < deadline_ns) {
+            self.packet_received = true;
+            self.logical_ns = delivery_ns;
+            return self.base.vtable.batchAwaitConcurrent(self.base.userdata, batch, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+        }
+        std.debug.assert(deadline_ns >= self.logical_ns);
+        self.logical_ns = deadline_ns;
+        batch.cancel(self.base);
+        return error.Timeout;
+    }
+};
+
 test "peer learning has an absolute deadline and propagates cancellation" {
-    const Clock = struct {
-        var active: *@This() = undefined;
-        base_now: @TypeOf(std.testing.io.vtable.now),
-        base_wait: @TypeOf(std.testing.io.vtable.batchAwaitConcurrent),
-        offset_ns: std.atomic.Value(i64) = .init(0),
-
-        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-            var timestamp = active.base_now(context, clock);
-            if (clock == .awake) timestamp.nanoseconds += active.offset_ns.load(.acquire);
-            return timestamp;
-        }
-
-        fn wait(context: ?*anyopaque, batch: *std.Io.Batch, timeout: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
-            var mapped = timeout;
-            switch (mapped) {
-                .deadline => |*deadline| if (deadline.clock == .awake) {
-                    deadline.raw.nanoseconds -= active.offset_ns.load(.acquire);
-                },
-                else => {},
-            }
-            return active.base_wait(context, batch, mapped);
-        }
-    };
     for ([_]bool{ false, true }) |cancel| {
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
         defer threaded.deinit();
         const io = threaded.io();
-        var vtable = io.vtable.*;
-        var clock = Clock{ .base_now = vtable.now, .base_wait = vtable.batchAwaitConcurrent };
-        Clock.active = &clock;
-        vtable.now = Clock.now;
-        vtable.batchAwaitConcurrent = Clock.wait;
-        const timed_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
         const address = Address{ .ip4 = .loopback(0) };
         const host = try address.bind(io, .{ .mode = .dgram, .protocol = .udp });
         defer host.close(io);
@@ -322,32 +342,49 @@ test "peer learning has an absolute deadline and propagates cancellation" {
         defer advertised.close(io);
         const learned = try address.bind(io, .{ .mode = .dgram, .protocol = .udp });
         defer learned.close(io);
-        var check = TestCheck{ .io = timed_io, .socket = host, .remote = advertised.address, .attempt = try PunchAttempt.init(@splat(0x42), @splat(0x11), @splat(0xa1), .{
+        var check = TestCheck{ .io = io, .socket = host, .remote = advertised.address, .attempt = try PunchAttempt.init(@splat(0x42), @splat(0x11), @splat(0xa1), .{
             .initial_retry_ms = 400,
             .maximum_retry_ms = 400,
             .max_attempts = 1,
         }), .learn = true };
         const started = std.Io.Timestamp.now(io, .awake);
-        var task = try io.concurrent(TestCheck.run, .{&check});
-        defer task.cancel(io);
         var buffer: [256]u8 = undefined;
-        _ = try advertised.receiveTimeout(io, &buffer, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
         if (cancel) {
+            var task = try io.concurrent(TestCheck.run, .{&check});
+            defer task.cancel(io);
+            _ = try advertised.receiveTimeout(io, &buffer, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
             task.cancel(io);
             try std.testing.expectEqual(@as(?anyerror, error.Canceled), check.failure);
             try host.send(io, &advertised.address, "borrowed-socket-open");
             const retained = try advertised.receiveTimeout(io, &buffer, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
             try std.testing.expectEqualStrings("borrowed-socket-open", retained.data);
+            try std.testing.expect(started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() < 550);
         } else {
-            // Advance logical time without depending on a sleep finishing before the deadline.
-            clock.offset_ns.store(250 * std.time.ns_per_ms, .release);
-            const probe = wire.encode(@splat(0x42), .{ .kind = .probe, .attempt_id = @splat(0x11), .nonce = @splat(0xb2) });
-            try learned.send(io, &host.address, &probe);
-            task.await(io);
+            var clock = DeadlineTestIo{ .base = io, .host = host, .learned = learned };
+            var vtable = std.Io.failing.vtable.*;
+            vtable.now = DeadlineTestIo.now;
+            vtable.randomSecure = DeadlineTestIo.randomSecure;
+            vtable.operate = DeadlineTestIo.operate;
+            vtable.batchAwaitConcurrent = DeadlineTestIo.receive;
+            check.io = .{ .userdata = &clock, .vtable = &vtable };
+            check.run();
             try std.testing.expectEqual(@as(?anyerror, error.PunchFailed), check.failure);
+            try std.testing.expectEqual(@as(i96, 400 * std.time.ns_per_ms), clock.logical_ns);
+            try std.testing.expect(check.selected == null);
             try std.testing.expectEqual(@as(u32, 2), check.attempt.diagnostics.probe_sends);
+            var challenges: usize = 0;
+            for (0..2) |_| {
+                const received = try learned.receiveTimeout(io, &buffer, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+                try std.testing.expect(sameIPv4(received.from, host.address));
+                const message = try wire.decode(@splat(0x42), received.data);
+                if (message.kind == .probe) {
+                    challenges += 1;
+                    try std.testing.expect(!std.mem.eql(u8, &message.nonce, &@as(wire.Nonce, @splat(0xa1))));
+                    try std.testing.expect(!std.mem.eql(u8, &message.nonce, &@as(wire.Nonce, @splat(0xb2))));
+                } else try std.testing.expectEqual(wire.Kind.acknowledgement, message.kind);
+            }
+            try std.testing.expectEqual(@as(usize, 1), challenges);
         }
-        try std.testing.expect(started.durationTo(std.Io.Timestamp.now(timed_io, .awake)).toMilliseconds() < 550);
     }
 }
 

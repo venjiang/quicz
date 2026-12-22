@@ -16,6 +16,62 @@ const StunBinding = @import("stun_binding.zig").Binding;
 
 const log = std.log.scoped(.quicz_runtime);
 
+fn routedHandshakeOutput(comptime Runtime: type) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const protection = quicz.protection;
+    const Path = if (Runtime == Server) endpoint.Udp4Tuple else endpoint.Udp6Tuple;
+    const Family = @import("udp_address.zig").ForTuple(Path);
+    const address: std.Io.net.IpAddress = if (Runtime == Server) .{ .ip4 = .loopback(0) } else .{ .ip6 = .loopback(0) };
+    const peer = try address.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer peer.close(io);
+    var server = try Runtime.init(allocator, io, .{
+        .port = 0,
+        .alpn = &.{},
+        .cert_der = &.{},
+        .private_key = &.{},
+    });
+    defer server.deinit();
+    const server_cid: [8]u8 = @splat(0x61);
+    const peer_cid: [8]u8 = @splat(0x62);
+    const peer_secret: [protection.traffic_secret_len]u8 = @splat(0x63);
+    const server_secret: [protection.traffic_secret_len]u8 = @splat(0x64);
+    const record = try allocator.create(ServerRecord);
+    {
+        errdefer allocator.destroy(record);
+        record.* = .{ .handle = 1, .transport = try Tls13ServerTransport.init(allocator, .{ .max_datagram_size = 1200 }, .{}) };
+        errdefer record.deinit();
+        try record.transport.setOriginalDestinationConnectionId(&server_cid);
+        try record.transport.setLocalInitialSourceConnectionId(&server_cid);
+        try record.transport.setPeerInitialSourceConnectionId(&peer_cid);
+        try record.connectionRef().installHandshakeTrafficSecrets(.{ .local = server_secret, .peer = peer_secret });
+        try record.connectionRef().validatePeerAddress();
+        try server.server_ep.records.adopt(1, record);
+    }
+    const path = Path{ .local = Family.fromIp(server.socket.address).?, .remote = Family.fromIp(peer.address).? };
+    try server.server_ep.lifecycle.registerConnectionId(1, &server_cid, path, .{});
+    var client = try quicz.Connection.init(allocator, .client, .{});
+    defer client.deinit();
+    try client.installHandshakeTrafficSecrets(.{ .local = peer_secret, .peer = server_secret });
+    try client.sendPingInSpace(.handshake);
+    const incoming = (try client.pollProtectedHandshakeDatagramWithInstalledKeys(1, &server_cid, &peer_cid)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(incoming);
+    server.processDatagram(io, allocator, peer.address, incoming);
+    var buffer: [2048]u8 = undefined;
+    const reply = try peer.receiveTimeout(io, &buffer, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } });
+    try std.testing.expect(std.meta.eql(reply.from, server.socket.address));
+    const header = try protection.peekProtectedLongPacketInfo(reply.data);
+    try std.testing.expect(header.packet_type == .handshake);
+}
+
+test "IPv4 routed Handshake sends and frees its populated output buffer" {
+    try routedHandshakeOutput(Server);
+}
+
+test "IPv6 routed Handshake sends and frees its populated output buffer" {
+    try routedHandshakeOutput(IPv6Server);
+}
+
 fn registerValidatedHandoff(coordinator: *quicz.connectivity.shared_punch_coordinator.SharedPunchCoordinator, remote: std.Io.net.IpAddress, attempt_id: quicz.connectivity.punch_wire.AttemptId) !void {
     const wire = quicz.connectivity.punch_wire;
     const key: wire.Key = @splat(0x42);
@@ -1483,6 +1539,8 @@ pub fn ServerForTuple(comptime Path: type) type {
         next_handle: u64 = 1,
         alpn: []const []const u8,
         cert_der: []const u8,
+        /// TLS transports borrow these headers through connection teardown.
+        cert_chain_storage: [1][]const u8,
         private_key: []const u8,
         private_key_algorithm: quicz.tls13.PrivateKeyAlgorithm,
         prefer_chacha20: bool = false,
@@ -1580,6 +1638,7 @@ pub fn ServerForTuple(comptime Path: type) type {
                 .server_ep = server_ep,
                 .alpn = config.alpn,
                 .cert_der = config.cert_der,
+                .cert_chain_storage = .{config.cert_der},
                 .private_key = config.private_key,
                 .private_key_algorithm = config.private_key_algorithm,
                 .prefer_chacha20 = config.prefer_chacha20,
@@ -2180,7 +2239,6 @@ pub fn ServerForTuple(comptime Path: type) type {
                         log.err("drive: allocate ServerRecord: {}", .{e});
                         return;
                     };
-                    const cert_chain = [_][]const u8{self.cert_der};
                     record.* = .{
                         .handle = handle,
                         .admission = self.connection_admission,
@@ -2194,7 +2252,7 @@ pub fn ServerForTuple(comptime Path: type) type {
                             .max_idle_timeout_ms = self.max_idle_timeout_ms,
                         }, .{
                             .alpn = self.alpn,
-                            .cert_chain_der = &cert_chain,
+                            .cert_chain_der = &self.cert_chain_storage,
                             .private_key_bytes = self.private_key,
                             .private_key_algorithm = self.private_key_algorithm,
                             .prefer_chacha20 = self.prefer_chacha20,
@@ -2294,6 +2352,22 @@ pub fn ServerForTuple(comptime Path: type) type {
                         }
                         break :blk .application;
                     };
+                    // The lifecycle authenticates input before owning a candidate.
+                    // Fresh tokens also permit a full-size follow-up after a
+                    // short challenge constrained by path amplification credit.
+                    var path_challenge: ?[8]u8 = null;
+                    if (Path == endpoint.Udp4Tuple and effective_data.len > 0 and effective_data[0] & 0x80 == 0) {
+                        if (self.server_ep.lifecycle.routeDatagram(path, effective_data)) |route| {
+                            if (route.path_changed) if (self.server_ep.records.records.get(route.connection_id)) |record| {
+                                const conn = record.connectionRef();
+                                if (conn.handshakeConfirmed()) {
+                                    var token: [8]u8 = undefined;
+                                    io.randomSecure(&token) catch return;
+                                    path_challenge = token;
+                                }
+                            };
+                        } else |_| {}
+                    }
                     const step = self.server_ep.receiveDatagramStepWithRoutePath(
                         allocator,
                         path,
@@ -2301,7 +2375,7 @@ pub fn ServerForTuple(comptime Path: type) type {
                         effective_data,
                         &[_]u8{},
                         &[_]quic_packet.Version{ .v1, .v2 },
-                        .{ .space = space, .out = &scratch, .unpredictable_prefix = &[_]u8{}, .supported_versions = &[_]quic_packet.Version{ .v1, .v2 } },
+                        .{ .space = space, .out = &scratch, .unpredictable_prefix = &[_]u8{}, .supported_versions = &[_]quic_packet.Version{ .v1, .v2 }, .path_challenge_data = path_challenge, .validate_path_mtu = Path == endpoint.Udp4Tuple },
                         &scratch,
                         &[_]u8{},
                         &initial_out,
@@ -2324,8 +2398,13 @@ pub fn ServerForTuple(comptime Path: type) type {
                     switch (step.process) {
                         .routed => |routed| switch (routed) {
                             .installed_key => |ik| {
+                                if (ik.feed) |feed| if (feed.updated_route) |updated| {
+                                    const committed = self.server_ep.lifecycle.currentRoutePath(updated.destination_connection_id.asSlice()) catch null;
+                                    if (committed) |selected| log.debug("path migration committed connection={d} remote_port={d}", .{ updated.connection_id, selected.remote.port });
+                                };
                                 for (installed_out[0..ik.drain.datagrams_written]) |o| {
-                                    self.socket.send(io, &dest, o.datagram) catch {};
+                                    var output_address = Family.toIp(o.path.remote);
+                                    self.socket.send(io, &output_address, o.datagram) catch {};
                                     allocator.free(o.datagram);
                                 }
                                 if (ik.feed) |received| switch (received.feed) {
@@ -2355,7 +2434,8 @@ pub fn ServerForTuple(comptime Path: type) type {
                                             }
                                         },
                                         .handshake => |hs| {
-                                            for (handshake_out[0..hs.backend.backend.drain.datagrams_written]) |o| {
+                                            // A single Handshake packet drains into the generic output buffer.
+                                            for (initial_out[0..hs.backend.backend.drain.datagrams_written]) |o| {
                                                 self.socket.send(io, &dest, o.datagram) catch |e| log.err("drive: send routed handshake response: {}", .{e});
                                                 allocator.free(o.datagram);
                                             }
