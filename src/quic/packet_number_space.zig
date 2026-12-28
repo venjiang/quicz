@@ -38,8 +38,8 @@ pub const ReceivedPacketRanges = struct {
     /// Return whether this packet number remains in the receive history.
     pub fn contains(self: ReceivedPacketRanges, packet_number: u64) bool {
         for (self.ranges[0..self.count]) |range| {
-            if (packet_number > range.largest) continue;
-            return packet_number >= range.smallest;
+            if (packet_number > range.largest) return false;
+            if (packet_number >= range.smallest) return true;
         }
         return false;
     }
@@ -239,6 +239,11 @@ test "received packet ranges merge reordered packets and encode ACK gaps" {
     try std.testing.expect(received.record(2));
     try std.testing.expect(!received.record(2));
     try std.testing.expectEqual(@as(u64, 3), received.nextExpectedPacketNumber());
+
+    try std.testing.expect(received.contains(0));
+    try std.testing.expect(!received.contains(1));
+    try std.testing.expect(received.contains(2));
+    try std.testing.expect(!received.contains(3));
 
     const gapped_ack = received.ackFrame() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u64, 2), gapped_ack.largest_acknowledged);

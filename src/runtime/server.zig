@@ -593,6 +593,52 @@ const ConnState = struct {
     send_pending: bool = false,
     send_flush_id: std.atomic.Value(u32) = .init(0),
 
+    /// Reserve all storage before consuming bytes or publishing a new stream.
+    fn queueReceivedStream(self: *ConnState, allocator: std.mem.Allocator, sid: u64, available: usize, finished: bool) !void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        const existing = for (self.recv_streams.items) |*queued| {
+            if (queued.id == sid) break queued;
+        } else null;
+        if (existing == null) {
+            try self.recv_streams.ensureUnusedCapacity(allocator, 1);
+            try self.pending_streams.ensureUnusedCapacity(allocator, 1);
+        }
+        var fresh = StreamRecvState{ .id = sid };
+        errdefer fresh.queue.deinit(allocator);
+        const destination = existing orelse &fresh;
+        try destination.queue.ensureUnusedCapacity(allocator, available);
+        const buffer = destination.queue.unusedCapacitySlice()[0..available];
+        const read = (try self.conn.recvOnStream(sid, buffer)) orelse 0;
+        destination.queue.items.len += read;
+        destination.eof = finished;
+        if (existing == null) {
+            self.recv_streams.appendAssumeCapacity(fresh);
+            self.pending_streams.appendAssumeCapacity(sid);
+        }
+    }
+
+    fn queueReadyStreams(self: *ConnState, allocator: std.mem.Allocator, pushed: *bool) !void {
+        const conn = self.conn;
+        for (conn.recv_streams.items) |*stream| {
+            const sid = stream.stream_id;
+            if (sid & 1 != 0 or stream.data_read_observed or stream.reset_read_observed) continue;
+            const reset = stream.reset_error_code != null;
+            const available = stream.data.items.len - stream.read_offset;
+            const finished = !reset and stream.final_size == stream.data.items.len;
+            if (finished or (available != 0 and (!reset or conn.config.enable_reset_partial_delivery))) {
+                try self.queueReceivedStream(allocator, sid, available, finished);
+                pushed.* = true;
+            }
+            if (reset) {
+                // Observe the reset to release stream credit without reporting FIN.
+                _ = conn.recvOnStream(sid, &.{}) catch |err| {
+                    if (err != error.StreamClosed) return err;
+                };
+            }
+        }
+    }
+
     fn deinit(self: *ConnState, alloc: std.mem.Allocator) void {
         for (self.recv_streams.items) |*s| s.queue.deinit(alloc);
         self.recv_streams.deinit(alloc);
@@ -1170,7 +1216,34 @@ fn pendingRecoveryKeepsPeer(comptime Runtime: type) !void {
     try std.testing.expect(owner_packets != 0);
 }
 
-fn routedStreamDelivery(comptime Runtime: type) !void {
+const DeliveryFault = struct {
+    persistent: bool,
+    failures: usize = 0,
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.persistent or self.failures == 0) {
+            self.failures += 1;
+            return null;
+        }
+        return std.testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ra);
+    }
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+};
+
+fn routedStreamDelivery(comptime Runtime: type, fault: ?DeliveryFault) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const protection = quicz.protection;
@@ -1228,23 +1301,127 @@ fn routedStreamDelivery(comptime Runtime: type) !void {
     server.processDatagram(io, allocator, peer.address, datagram);
     const routed = server.conns.get(1).?;
     const untouched = server.conns.get(2).?;
+    try std.testing.expectEqual(@as(usize, 0), untouched.recv_streams.items.len);
+    try std.testing.expectEqual(@as(usize, 0), untouched.conn.recv_streams.items[0].read_offset);
     try std.testing.expectEqual(@as(usize, 1), routed.recv_streams.items.len);
     try std.testing.expectEqual(@as(u64, 1024), routed.recv_streams.items[0].id);
     try std.testing.expectEqualStrings("routed", routed.recv_streams.items[0].queue.items);
     try std.testing.expect(routed.recv_streams.items[0].eof);
-    try std.testing.expectEqual(@as(usize, 0), untouched.recv_streams.items.len);
-    try std.testing.expectEqual(@as(usize, 0), untouched.conn.recv_streams.items[0].read_offset);
     const permits = routed.data_sem.permits;
     server.processDatagram(io, allocator, peer.address, datagram);
     try std.testing.expectEqual(permits, routed.data_sem.permits);
+    try std.testing.expectEqual(@as(?u64, 1024), try server.tryAcceptStreamId(1));
+
+    if (fault) |setup| {
+        var failure = setup;
+        out.pos = 0;
+        try quicz.frame.encodeFrame(out.writer(), .{ .stream = .{ .stream_id = 0, .offset = 0, .data = "second", .fin = true } });
+        const second = try protection.protectShortPacketAes128(allocator, .{
+            .dcid = &@as([8]u8, @splat(1)),
+            .key_phase = false,
+            .packet_number = 1,
+        }, .{ .len = 4, .truncated_packet_number = 1 }, protection.deriveAes128PacketProtectionKeys(peer_secret), out.getWritten());
+        defer allocator.free(second);
+        // Fail only the runtime queue. The transport can still emit the close.
+        server.allocator = failure.allocator();
+        server.processDatagram(io, allocator, peer.address, second);
+        server.allocator = allocator;
+        server.publishConnectionState();
+
+        try std.testing.expectEqual(@as(usize, if (failure.persistent) 2 else 1), failure.failures);
+        try std.testing.expect(!routed.conn.stream_delivery_pending);
+        try std.testing.expect(!server.hasPendingWork());
+        try std.testing.expect(routed.data_sem.permits > permits);
+        try std.testing.expectEqual(@as(?usize, 6), try server.tryReceiveStreamData(1, 1024, &stream_payload));
+        try std.testing.expectEqualStrings("routed", stream_payload[0..6]);
+        try std.testing.expectEqual(@as(?usize, 0), try server.tryReceiveStreamData(1, 1024, &stream_payload));
+        if (failure.persistent) {
+            try std.testing.expectError(error.ConnectionClosed, server.tryAcceptStreamId(1));
+            try std.testing.expect(routed.conn.closeDeadline() != null);
+            try std.testing.expectEqual(@as(usize, 0), routed.conn.findRecvStream(0).?.read_offset);
+            var received_close = false;
+            var packet_buffer: [2048]u8 = undefined;
+            for (0..16) |_| {
+                const received = try peer.receiveTimeout(io, &packet_buffer, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+                var opened = try protection.unprotectShortPacketAes128(allocator, protection.deriveAes128PacketProtectionKeys(local_secret), received.data, 8, 0);
+                defer protection.deinitProtectedShortPacket(&opened, allocator);
+                var decoded = try quicz.frame.decodeFrameSliceBorrowing(opened.packet.plaintext, allocator);
+                defer quicz.frame.deinitFrameBorrowing(&decoded.frame, allocator);
+                if (decoded.frame != .connection_close) continue;
+                try std.testing.expectEqual(quicz.transport_error.codeValue(.internal_error), decoded.frame.connection_close.error_code);
+                received_close = true;
+                break;
+            }
+            try std.testing.expect(received_close);
+        } else {
+            try std.testing.expectEqual(@as(?u64, 0), try server.tryAcceptStreamId(1));
+            try std.testing.expectEqual(@as(?usize, 6), try server.tryReceiveStreamData(1, 0, &stream_payload));
+            try std.testing.expectEqualStrings("second", stream_payload[0..6]);
+            try std.testing.expectEqual(@as(?usize, 0), try server.tryReceiveStreamData(1, 0, &stream_payload));
+            try std.testing.expectEqual(@as(?u64, null), try server.tryAcceptStreamId(1));
+        }
+        // A separate connection continues through the same endpoint.
+        const other = try protection.protectShortPacketAes128(allocator, .{
+            .dcid = &@as([8]u8, @splat(2)),
+            .key_phase = false,
+            .packet_number = 1,
+        }, .{ .len = 4, .truncated_packet_number = 1 }, protection.deriveAes128PacketProtectionKeys(peer_secret), &.{0x01});
+        defer allocator.free(other);
+        server.processDatagram(io, allocator, peer.address, other);
+        try std.testing.expectEqual(@as(?u64, 0), try server.tryAcceptStreamId(2));
+        try std.testing.expectEqual(@as(?usize, 9), try server.tryReceiveStreamData(2, 0, &stream_payload));
+        try std.testing.expectEqualStrings("untouched", stream_payload[0..9]);
+        return;
+    }
+
+    // Control packets and gaps do not wake the handler. A reset releases
+    // stream credit without a successful EOF. A FIN can arrive before data.
+    const frames = [_]quicz.frame.Frame{
+        .{ .ping = {} },
+        .{ .stream = .{ .stream_id = 2, .offset = 2, .data = "cd", .fin = true } },
+        .{ .reset_stream = .{ .stream_id = 4, .application_error_code = 41, .final_size = 0 } },
+        .{ .stream = .{ .stream_id = 0, .offset = 0, .data = "", .fin = true } },
+        .{ .stream = .{ .stream_id = 2, .offset = 0, .data = "ab", .fin = false } },
+    };
+    for (frames, 1..) |frame, pn| {
+        out.pos = 0;
+        try quicz.frame.encodeFrame(out.writer(), frame);
+        const packet = try protection.protectShortPacketAes128(allocator, .{
+            .dcid = &@as([8]u8, @splat(1)),
+            .key_phase = false,
+            .packet_number = pn,
+        }, .{ .len = 4, .truncated_packet_number = @intCast(pn) }, protection.deriveAes128PacketProtectionKeys(peer_secret), out.getWritten());
+        defer allocator.free(packet);
+        server.processDatagram(io, allocator, peer.address, packet);
+        if (pn <= 3) try std.testing.expectEqual(permits, routed.data_sem.permits);
+    }
+    try std.testing.expect(routed.conn.findRecvStream(4).?.reset_read_observed);
+    try std.testing.expectEqual(@as(?u64, 0), try server.tryAcceptStreamId(1));
+    try std.testing.expectEqual(@as(?u64, 2), try server.tryAcceptStreamId(1));
+    try std.testing.expectEqual(@as(?u64, null), try server.tryAcceptStreamId(1));
+    try std.testing.expectEqual(@as(?usize, 0), try server.tryReceiveStreamData(1, 0, &stream_payload));
+    try std.testing.expectEqual(@as(?usize, 4), try server.tryReceiveStreamData(1, 2, &stream_payload));
+    try std.testing.expectEqualStrings("abcd", stream_payload[0..4]);
+    try std.testing.expectEqual(@as(?usize, 0), try server.tryReceiveStreamData(1, 2, &stream_payload));
+    try std.testing.expectEqual(@as(usize, 0), untouched.recv_streams.items.len);
 }
 
 test "IPv4 receive delivers high stream IDs only to the routed connection" {
-    try routedStreamDelivery(Server);
+    try routedStreamDelivery(Server, null);
 }
 
 test "IPv6 receive delivers high stream IDs only to the routed connection" {
-    try routedStreamDelivery(IPv6Server);
+    try routedStreamDelivery(IPv6Server, null);
+}
+
+test "runtime stream delivery retries a transient allocation failure without a new packet" {
+    try routedStreamDelivery(Server, .{ .persistent = false });
+    try routedStreamDelivery(IPv6Server, .{ .persistent = false });
+}
+
+test "runtime stream delivery closes only the affected connection after a second allocation failure" {
+    try routedStreamDelivery(Server, .{ .persistent = true });
+    try routedStreamDelivery(IPv6Server, .{ .persistent = true });
 }
 
 test "runtime client recovers lost Finished and HANDSHAKE_DONE before confirming" {
@@ -1921,58 +2098,26 @@ pub fn ServerForTuple(comptime Path: type) type {
         }
 
         fn deliverReceivedStreams(self: *ServerSelf, handle: u64) void {
-            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-            defer self.mutex.unlock();
             const record = self.server_ep.records.get(handle) orelse return;
-            const st = self.conns.get(handle) orelse return;
             const conn = record.connectionRef();
-            var stream_buf: [4096]u8 = undefined;
+            if (!conn.stream_delivery_pending or conn.isClosingOrClosed()) return;
+            // Only the drive task adds and reclaims connection states.
+            const st = self.conns.get(handle) orelse return;
+            conn.stream_delivery_pending = false;
             var pushed = false;
-            for (conn.recv_streams.items) |stream| {
-                const sid = stream.stream_id;
-                while (true) {
-                    const n = conn.recvOnStream(sid, &stream_buf) catch break;
-                    const len = n orelse break;
-                    if (len == 0) break;
-                    while (!st.mutex.tryLock()) std.atomic.spinLoopHint();
-                    var idx: ?usize = null;
-                    for (st.recv_streams.items, 0..) |queued, i| {
-                        if (queued.id == sid) {
-                            idx = i;
-                            break;
-                        }
-                    }
-                    if (idx == null) {
-                        st.recv_streams.append(self.allocator, .{ .id = sid }) catch {};
-                        idx = st.recv_streams.items.len - 1;
-                        st.pending_streams.append(self.allocator, sid) catch {};
-                    }
-                    st.recv_streams.items[idx.?].queue.appendSlice(self.allocator, stream_buf[0..len]) catch {};
-                    pushed = true;
-                    st.mutex.unlock();
-                }
-                if (conn.recvStreamFinished(sid) catch false) {
-                    while (!st.mutex.tryLock()) std.atomic.spinLoopHint();
-                    var idx: ?usize = null;
-                    for (st.recv_streams.items, 0..) |queued, i| {
-                        if (queued.id == sid) {
-                            idx = i;
-                            break;
-                        }
-                    }
-                    if (idx == null) {
-                        st.recv_streams.append(self.allocator, .{ .id = sid }) catch {};
-                        idx = st.recv_streams.items.len - 1;
-                        st.pending_streams.append(self.allocator, sid) catch {};
-                    }
-                    if (!st.recv_streams.items[idx.?].eof) {
-                        st.recv_streams.items[idx.?].eof = true;
-                        pushed = true;
-                    }
-                    st.mutex.unlock();
-                }
+            defer if (pushed) st.data_sem.post(self.io);
+            // Retry once before parking. Already delivered bytes and FINs
+            // remain consumed, even when a later stream fails.
+            for (0..2) |attempt| {
+                st.queueReadyStreams(self.allocator, &pushed) catch |err| {
+                    if (err == error.OutOfMemory and attempt == 0) continue;
+                    log.warn("connection {d}: stream delivery failed: {}", .{ handle, err });
+                    // An empty reason lets the transport queue the close without allocating.
+                    conn.closeConnection(quicz.transport_error.codeValue(.internal_error), 0, "") catch |close_err|
+                        log.err("connection {d}: stream delivery close failed: {}", .{ handle, close_err });
+                };
+                return;
             }
-            if (pushed) st.data_sem.post(self.io);
         }
 
         /// Drain queued stream sends and emit outgoing datagrams.

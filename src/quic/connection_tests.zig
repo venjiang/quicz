@@ -51491,6 +51491,38 @@ test "processProtectedLongDatagramInSpace rejects oversized UDP datagram before 
     try std.testing.expectEqual(@as(?u64, null), client.pendingAckLargest(.handshake));
 }
 
+test "processProtectedLongDatagram releases the pending Initial CID when a coalesced close starts draining" {
+    const allocator = std.testing.allocator;
+    var client = try Connection.init(allocator, .client, .{});
+    defer client.deinit();
+    const keys = (try protection.deriveInitialSecrets(.v1, "original")).server;
+    var packets: [256]u8 = undefined;
+    var used: usize = 0;
+    // A transport close followed by an Initial carrying PING and padding.
+    for ([_]packet.PacketType{ .handshake, .initial }) |kind| {
+        const payload: []const u8 = if (kind == .handshake) &.{ 0x1c, 0, 0, 0 } else &.{ 1, 0, 0, 0 };
+        const datagram = try protection.protectLongPacketAes128(allocator, .{
+            .version = .v1,
+            .dcid = "host",
+            .scid = "peer",
+            .packet_type = kind,
+            .token = "",
+            .packet_number = 0,
+            .payload_length = 0,
+        }, try packet.encodePacketNumberForHeader(0, null), keys, payload);
+        defer allocator.free(datagram);
+        @memcpy(packets[used..][0..datagram.len], datagram);
+        used += datagram.len;
+    }
+    try std.testing.expectEqual(2, try client.processProtectedLongDatagram(0, .{
+        .initial = keys,
+        .handshake = keys,
+    }, packets[0..used]));
+    try std.testing.expectEqual(ConnectionState.draining, client.connectionState());
+    try std.testing.expect(client.peer_initial_source_connection_id == null);
+    try std.testing.expectEqual(0, client.nextPeerPacketNumber(.initial));
+}
+
 test "processProtectedLongDatagram routes coalesced Initial and Handshake packets" {
     const original_dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
     const client_scid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
@@ -56762,6 +56794,170 @@ test "processDatagram queues ACK for ack-eliciting payloads" {
     try std.testing.expectEqual(@as(?[]u8, null), try client.pollTx(70 * ms, &datagram));
 }
 
+fn challengesForResponseLimit(buf: []u8, count: usize) ![]const u8 {
+    var out = buffer.fixedWriter(buf);
+    for (0..count) |index| {
+        const token: u8 = @intCast(index);
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+    }
+    return out.getWritten();
+}
+
+test "PATH_RESPONSE capacity drops a whole packet and accepts duplicate challenges at the limit" {
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    var buf: [640]u8 = undefined;
+    try server.processDatagram(0, try challengesForResponseLimit(&buf, 65));
+    try std.testing.expectEqual(@as(usize, 0), server.pending_path_responses.items.len);
+    try std.testing.expectEqual(@as(?u64, null), server.pendingAckLargest(.application));
+
+    try server.processDatagramOrClose(ms, try challengesForResponseLimit(&buf, 63));
+    var out = buffer.fixedWriter(&buf);
+    const credit = server.peer_max_data + 1;
+    try frame.encodeFrame(out.writer(), .{ .max_data = .{ .maximum_data = credit } });
+    for ([_]u8{ 0, 63, 63 }) |token| {
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+    }
+    try server.processDatagramOrClose(2 * ms, out.getWritten());
+    try std.testing.expectEqual(credit, server.peer_max_data);
+    try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+    try server.processDatagramOrClose(3 * ms, out.getWritten());
+    try std.testing.expectEqual(@as(?u64, 2), server.pendingAckLargest(.application));
+    try server.processDatagramOrClose(4 * ms, &.{1});
+    try std.testing.expectEqual(@as(?u64, 3), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+}
+
+test "PATH_RESPONSE capacity preserves packet number, key phase and flow credit until retry" {
+    const secrets = try protection.deriveInitialSecrets(.v1, "response-limit");
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    try server.confirmHandshake();
+    try server.installOneRttTrafficSecrets(.{ .local = secrets.server.secret, .peer = secrets.client.secret });
+    var buf: [640]u8 = undefined;
+    try server.processDatagram(0, try challengesForResponseLimit(&buf, 63));
+    var out = buffer.fixedWriter(&buf);
+    const credit = server.peer_max_data;
+    try frame.encodeFrame(out.writer(), .{ .max_data = .{ .maximum_data = credit + 1 } });
+    for ([_]u8{ 63, 64 }) |token| {
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+    }
+    var sender = protection.Aes128KeyPhaseState.init(secrets.client, false);
+    sender.initiateKeyUpdate();
+    const incoming = try protection.protectShortPacketAes128(std.testing.allocator, .{
+        .dcid = "host",
+        .key_phase = sender.currentKeyPhase(),
+        .packet_number = 1,
+    }, try packet.encodePacketNumberForHeader(1, null), sender.currentKeys(), out.getWritten());
+    defer std.testing.allocator.free(incoming);
+    try server.processProtectedShortDatagramWithInstalledKeysOrClose(ms, 4, incoming);
+    try std.testing.expectEqual(credit, server.peer_max_data);
+    try std.testing.expectEqual(@as(usize, 63), server.pending_path_responses.items.len);
+    try std.testing.expectEqual(@as(?u64, 0), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(u64, 1), server.nextPeerPacketNumber(.application));
+    try std.testing.expectEqual(@as(?bool, false), server.peerOneRttKeyPhase());
+    try std.testing.expectEqual(@as(?bool, false), server.localOneRttKeyPhase());
+    try std.testing.expectEqual(@as(?i64, null), server.oneRttKeyDiscardDeadline());
+
+    var sent: [64]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, server.pollTx(2 * ms, sent[0..1]));
+    try std.testing.expectEqual(@as(usize, 63), server.pending_path_responses.items.len);
+    _ = (try server.pollTx(3 * ms, &sent)) orelse return error.TestUnexpectedResult;
+    try server.processProtectedShortDatagramWithInstalledKeysOrClose(4 * ms, 4, incoming);
+    try std.testing.expectEqual(credit + 1, server.peer_max_data);
+    try std.testing.expectEqual(@as(?u64, 1), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(u64, 2), server.nextPeerPacketNumber(.application));
+    try std.testing.expectEqual(@as(?bool, true), server.peerOneRttKeyPhase());
+    try std.testing.expectEqual(@as(?bool, true), server.localOneRttKeyPhase());
+    try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+    for (server.pending_path_responses.items, 1..) |reply, i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), reply.data[0]);
+    }
+
+    const deadline = server.oneRttKeyDiscardDeadline();
+    _ = (try server.pollTx(5 * ms, &sent)) orelse return error.TestUnexpectedResult;
+    try server.processProtectedShortDatagramWithInstalledKeysOrClose(6 * ms, 4, incoming);
+    try std.testing.expectEqual(@as(usize, 63), server.pending_path_responses.items.len);
+    try std.testing.expectEqual(@as(?u64, null), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(deadline, server.oneRttKeyDiscardDeadline());
+}
+
+test "PATH_RESPONSE capacity leaves protected zero RTT retryable" {
+    const secrets = try protection.deriveInitialSecrets(.v1, "response-limit");
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    var buf: [640]u8 = undefined;
+    const incoming = try protection.protectLongPacketAes128(std.testing.allocator, .{
+        .version = .v1,
+        .dcid = "host",
+        .scid = "peer",
+        .packet_type = .zero_rtt,
+        .token = &.{},
+        .packet_number = 0,
+        .payload_length = 0,
+    }, try packet.encodePacketNumberForHeader(0, null), secrets.client, try challengesForResponseLimit(&buf, 65));
+    defer std.testing.allocator.free(incoming);
+    try server.processProtectedZeroRttDatagramOrClose(ms, secrets.client, incoming);
+    try std.testing.expectEqual(@as(u64, 0), server.nextPeerPacketNumber(.application));
+    try std.testing.expectEqual(@as(?u64, null), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(usize, 0), server.pending_path_responses.items.len);
+}
+
+test "PATH_RESPONSE capacity preserves route credit and service output across paths" {
+    const secrets = try protection.deriveInitialSecrets(.v1, "response-limit");
+    const serving = endpoint.Udp4Tuple{
+        .local = endpoint.Udp4Address.init(.{ 127, 0, 0, 1 }, 4433),
+        .remote = endpoint.Udp4Address.init(.{ 127, 0, 0, 1 }, 50_000),
+    };
+    const candidate = endpoint.Udp4Tuple{ .local = serving.local, .remote = endpoint.Udp4Address.init(.{ 127, 0, 0, 1 }, 50_001) };
+    var lifecycle = EndpointConnectionLifecycle.init(std.testing.allocator);
+    defer lifecycle.deinit();
+    try lifecycle.registerConnectionId(3, "host", serving, .{});
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    try server.confirmHandshake();
+    try server.installOneRttTrafficSecrets(.{ .local = secrets.server.secret, .peer = secrets.client.secret });
+    var buf: [640]u8 = undefined;
+    const initial = try protection.protectShortPacketAes128(std.testing.allocator, .{
+        .dcid = "host",
+        .key_phase = false,
+        .packet_number = 0,
+    }, try packet.encodePacketNumberForHeader(0, null), secrets.client, try challengesForResponseLimit(&buf, 64));
+    defer std.testing.allocator.free(initial);
+    try server.processProtectedShortDatagramWithInstalledKeysFromPathOrClose(ms, 4, initial, .{ .ipv4 = candidate });
+
+    const options = EndpointFeedInstalledKeyDatagramOptions{
+        .space = .application,
+        .out = &.{},
+        .unpredictable_prefix = &.{},
+        .supported_versions = &.{.v1},
+    };
+    for ([_]endpoint.Udp4Tuple{ candidate, serving, candidate }, [_]u8{ 64, 0, 0 }, 0..) |path, token, i| {
+        var out = buffer.fixedWriter(&buf);
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+        const incoming = try protection.protectShortPacketAes128(std.testing.allocator, .{
+            .dcid = "host",
+            .key_phase = false,
+            .packet_number = 1 + i,
+        }, try packet.encodePacketNumberForHeader(1 + i, null), secrets.client, out.getWritten());
+        defer std.testing.allocator.free(incoming);
+        _ = try lifecycle.feedDatagramWithInstalledKeysAndUpdatePathOrClose(3, &server, path, @intCast((2 + i) * ms), incoming, options);
+        try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+        try std.testing.expectEqual(@as(u64, if (i == 2) 4 else 1), server.nextPeerPacketNumber(.application));
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), lifecycle.probe_allowances.count());
+        if (i == 0) {
+            try server.sendOnStream(try server.openStream(), "service", true);
+            const output = (try lifecycle.pollDatagramOnPath(3, &server, 2 * ms, .{ .space = .application, .destination_connection_id = "peer" }, serving)) orelse return error.TestUnexpectedResult;
+            defer std.testing.allocator.free(output.datagram);
+            try std.testing.expect(output.path.eql(serving));
+            try std.testing.expectEqual(@as(usize, 0), server.send_queue.items.len);
+        }
+    }
+}
+
 test "PATH_CHALLENGE queues PATH_RESPONSE with pending ACK" {
     var server = try Connection.init(std.testing.allocator, .server, .{});
     defer server.deinit();
@@ -57214,6 +57410,377 @@ test "RETIRE_CONNECTION_ID rejects invalid payload in local retirement when payl
     try out.writeByte(0xff);
 
     try std.testing.expectError(error.InvalidPacket, conn.processDatagram(10 * ms, out.getWritten()));
+}
+
+fn rotatePeerCid(conn: *Connection, seq: u8, prior: u8) !void {
+    try rotatePeerCidAt(conn, seq, prior, seq * ms);
+}
+
+fn rotatePeerCidAt(conn: *Connection, seq: u8, prior: u8, now: i64) !void {
+    var bytes: [64]u8 = undefined;
+    var out = buffer.fixedWriter(&bytes);
+    try frame.encodeFrame(out.writer(), .{ .new_connection_id = .{
+        .sequence_number = seq,
+        .retire_prior_to = prior,
+        .connection_id = &.{ 0xac, seq },
+        .stateless_reset_token = @splat(seq),
+    } });
+    try conn.processDatagramOrClose(now, out.getWritten());
+}
+
+fn ackRetirementPacket(conn: *Connection, number: u64, time: i64) !void {
+    var bytes: [64]u8 = undefined;
+    var out = buffer.fixedWriter(&bytes);
+    try frame.encodeFrame(out.writer(), .{ .ack = .{
+        .largest_acknowledged = number,
+        .first_ack_range = 0,
+        .ack_delay = 0,
+    } });
+    try conn.processDatagram(time, out.getWritten());
+}
+
+test "CID retirement frees acknowledged entries and preserves the latest destination" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    for (1..9) |i| {
+        const seq: u8 = @intCast(i);
+        try rotatePeerCid(&conn, seq, seq);
+        var tx: [64]u8 = undefined;
+        const number = conn.next_packet_number;
+        _ = (try conn.pollTx(seq * ms, &tx)) orelse return error.TestUnexpectedResult;
+        try ackRetirementPacket(&conn, number, seq * ms + 1);
+        try std.testing.expectEqual(@as(usize, 1), conn.active_connection_ids.items.len);
+        try std.testing.expectEqualSlices(u8, &.{ 0xac, seq }, conn.peerDestinationConnectionId().?);
+    }
+}
+
+test "CID retirement accounts for queued and unacknowledged notifications together" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    try rotatePeerCid(&conn, 1, 1);
+    var tx: [64]u8 = undefined;
+    _ = (try conn.pollTx(ms, &tx)) orelse return error.TestUnexpectedResult;
+    try rotatePeerCid(&conn, 2, 2);
+    try rotatePeerCid(&conn, 3, 3);
+    try rotatePeerCid(&conn, 4, 4);
+    try rotatePeerCid(&conn, 4, 4);
+    try std.testing.expectError(error.InvalidPacket, rotatePeerCid(&conn, 5, 5));
+    try std.testing.expectEqual(ConnectionState.closing, conn.connectionState());
+    try std.testing.expectEqual(@as(u64, 4), conn.largest_peer_retire_prior_to);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 4 }, conn.peerDestinationConnectionId().?);
+    const close_bytes = (try conn.pollTx(6 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    var decoded = try frame.decodeFrameSlice(close_bytes, std.testing.allocator);
+    defer frame.deinitFrame(&decoded.frame, std.testing.allocator);
+    try std.testing.expectEqual(transport_error.codeValue(.connection_id_limit_error), decoded.frame.connection_close.error_code);
+}
+
+test "CID retirement distinguishes an acknowledged duplicate from a late announcement" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    try rotatePeerCid(&conn, 2, 2);
+    var tx: [64]u8 = undefined;
+    const number = conn.next_packet_number;
+    _ = (try conn.pollTx(2 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    try ackRetirementPacket(&conn, number, 3 * ms);
+    try rotatePeerCid(&conn, 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
+    try rotatePeerCid(&conn, 1, 0);
+    try rotatePeerCid(&conn, 1, 0);
+    try std.testing.expectEqualSlices(u64, &.{1}, conn.pending_retire_connection_ids.items);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 2 }, conn.peerDestinationConnectionId().?);
+}
+
+test "CID retirement ignores acknowledged duplicates across a gap at capacity" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    try rotatePeerCid(&conn, 1, 1);
+    try rotatePeerCid(&conn, 3, 3);
+    try rotatePeerCid(&conn, 4, 4);
+
+    // Retire 0, 1 and 3. Sequence 2 has not arrived yet.
+    var tx: [64]u8 = undefined;
+    for (0..3) |_| _ = (try conn.pollTx(5 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    try conn.receiveAckInSpace(.application, 6 * ms, .{
+        .largest_acknowledged = 2,
+        .first_ack_range = 2,
+        .ack_delay = 0,
+    });
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
+
+    try rotatePeerCidAt(&conn, 2, 0, 6 * ms);
+    for (5..8) |i| try rotatePeerCidAt(&conn, @intCast(i), @intCast(i), @as(i64, @intCast(i + 2)) * ms);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 5, 6 }, conn.pending_retire_connection_ids.items);
+    try rotatePeerCidAt(&conn, 1, 1, 10 * ms);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 5, 6 }, conn.pending_retire_connection_ids.items);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 7 }, conn.peerDestinationConnectionId().?);
+}
+
+fn acknowledgeSparsePeerCids(conn: *Connection, count: u8) !void {
+    try conn.setPeerInitialSourceConnectionId("init");
+    var tx: [64]u8 = undefined;
+    for (0..count) |index| {
+        const seq: u8 = @intCast(2 * index + 1);
+        try rotatePeerCid(conn, seq, seq);
+        const number = conn.next_packet_number;
+        _ = (try conn.pollTx(seq * ms, &tx)) orelse return error.TestUnexpectedResult;
+        try ackRetirementPacket(conn, number, seq * ms + 1);
+    }
+}
+
+test "CID retirement retains old duplicates and missing IDs beyond 32 disjoint ranges" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try acknowledgeSparsePeerCids(&conn, 34);
+    try rotatePeerCidAt(&conn, 2, 0, 68 * ms);
+    for (68..71) |seq| try rotatePeerCid(&conn, @intCast(seq), @intCast(seq));
+    try std.testing.expectEqualSlices(u64, &.{ 2, 67, 68, 69 }, conn.pending_retire_connection_ids.items);
+    try rotatePeerCidAt(&conn, 1, 1, 71 * ms);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 67, 68, 69 }, conn.pending_retire_connection_ids.items);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 70 }, conn.peerDestinationConnectionId().?);
+}
+
+test "CID retirement permits merging and extending 64 ranges but rejects a 65th range" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try acknowledgeSparsePeerCids(&conn, 64);
+    // The handshake CID and sequence 1 share the first interval.
+    try rotatePeerCidAt(&conn, 1, 1, 128 * ms);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
+    try rotatePeerCidAt(&conn, 2, 0, 128 * ms);
+    try rotatePeerCid(&conn, 129, 129);
+    try rotatePeerCid(&conn, 130, 130);
+    try std.testing.expectError(error.InvalidPacket, rotatePeerCid(&conn, 132, 132));
+    try std.testing.expectEqual(ConnectionState.closing, conn.connectionState());
+    try std.testing.expectEqual(@as(u64, 130), conn.largest_peer_retire_prior_to);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 127, 129 }, conn.pending_retire_connection_ids.items);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 130 }, conn.peerDestinationConnectionId().?);
+    var tx: [96]u8 = undefined;
+    const close = (try conn.pollTx(133 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    var decoded = try frame.decodeFrameSlice(close, std.testing.allocator);
+    defer frame.deinitFrame(&decoded.frame, std.testing.allocator);
+    try std.testing.expectEqual(transport_error.codeValue(.protocol_violation), decoded.frame.connection_close.error_code);
+    try std.testing.expectEqual(@backingInt(frame.FrameType.new_connection_id), decoded.frame.connection_close.frame_type);
+}
+
+test "CID retirement reserves a complete batch before retiring any active ID" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    for (0..4) |i| try rotatePeerCid(&conn, @intCast(i), @intCast(i));
+    try rotatePeerCid(&conn, 4, 3);
+    try std.testing.expectError(error.InvalidPacket, rotatePeerCid(&conn, 5, 5));
+    try std.testing.expectEqual(@as(u64, 3), conn.largest_peer_retire_prior_to);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 1, 2 }, conn.pending_retire_connection_ids.items);
+    try std.testing.expectEqual(@as(u64, 2), conn.activeConnectionIdCount());
+    try std.testing.expectEqual(ConnectionState.closing, conn.connectionState());
+}
+
+test "CID retirement uses the configured limit and ACK releases a slot" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{ .active_connection_id_limit = 3 });
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 10, 10);
+    for (0..6) |seq| try rotatePeerCid(&conn, @intCast(seq), 0);
+    var tx: [64]u8 = undefined;
+    const number = conn.next_packet_number;
+    _ = (try conn.pollTx(11 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    try rotatePeerCid(&conn, 0, 0);
+    try std.testing.expectEqual(@as(usize, 5), conn.pending_retire_connection_ids.items.len);
+    try ackRetirementPacket(&conn, number, 12 * ms);
+    try rotatePeerCid(&conn, 6, 0);
+    try std.testing.expectEqual(@as(usize, 6), conn.pending_retire_connection_ids.items.len);
+    try std.testing.expectError(error.InvalidPacket, rotatePeerCid(&conn, 7, 0));
+    try std.testing.expectEqual(ConnectionState.closing, conn.connectionState());
+}
+
+test "CID retirement covers the peer initial source ID without a separate announcement" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try conn.setPeerInitialSourceConnectionId("init");
+    try rotatePeerCid(&conn, 1, 1);
+    try std.testing.expectEqualSlices(u64, &.{0}, conn.pending_retire_connection_ids.items);
+    const secrets = try protection.deriveInitialSecrets(.v1, "original");
+    const retire = (try conn.pollProtectedShortDatagram(2 * ms, "init", secrets.client)) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(retire);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 1 }, retire[1..3]);
+}
+
+test "CID retirement allocation failure keeps the current destination usable" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    {
+        // The close-on-error frame validator first copies the CID. Fail the next allocation.
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+        conn.allocator = failing.allocator();
+        defer conn.allocator = std.testing.allocator;
+        try std.testing.expectError(error.OutOfMemory, rotatePeerCid(&conn, 1, 1));
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expectEqual(@as(u64, 0), conn.largest_peer_retire_prior_to);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 0 }, conn.peerDestinationConnectionId().?);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
+    try rotatePeerCid(&conn, 1, 1);
+    try std.testing.expectEqualSlices(u64, &.{0}, conn.pending_retire_connection_ids.items);
+}
+
+test "CID retirement overflow closes only the affected protected connection" {
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    for (0..5) |i| try rotatePeerCid(&server, @intCast(i), @intCast(i));
+    const keys = try protection.deriveInitialSecrets(.v1, "original");
+    var payload: [64]u8 = undefined;
+    var writer = buffer.fixedWriter(&payload);
+    try frame.encodeFrame(writer.writer(), .{ .new_connection_id = .{
+        .sequence_number = 5,
+        .retire_prior_to = 5,
+        .connection_id = &.{ 0xac, 5 },
+        .stateless_reset_token = @splat(5),
+    } });
+    const incoming = try protection.protectShortPacketAes128(std.testing.allocator, .{
+        .dcid = "host",
+        .key_phase = false,
+        .packet_number = 5,
+    }, try packet.encodePacketNumberForHeader(5, null), keys.client, writer.getWritten());
+    defer std.testing.allocator.free(incoming);
+    try std.testing.expectError(error.InvalidPacket, server.processProtectedShortDatagramOrClose(5 * ms, keys.client, 4, incoming));
+    try std.testing.expectEqual(ConnectionState.closing, server.connectionState());
+    try std.testing.expectEqual(@as(u64, 5), server.nextPeerPacketNumber(.application));
+    const response = (try server.pollProtectedShortDatagram(6 * ms, server.peerDestinationConnectionId().?, keys.server)) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(response);
+    var peer = try Connection.init(std.testing.allocator, .client, .{});
+    defer peer.deinit();
+    try peer.processProtectedShortDatagram(7 * ms, keys.server, 2, response);
+    try std.testing.expectEqual(transport_error.codeValue(.connection_id_limit_error), peer.peerClose().?.connection.error_code);
+
+    var independent = try Connection.init(std.testing.allocator, .server, .{});
+    defer independent.deinit();
+    try independent.validatePeerAddress();
+    try independent.processProtectedShortDatagramOrClose(5 * ms, keys.client, 4, incoming);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 5 }, independent.peerDestinationConnectionId().?);
+    try std.testing.expectEqual(@as(?u64, 5), independent.pendingAckLargest(.application));
+}
+
+test "CID retirement never addresses the packet to the retired destination" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    const original = conn.peerDestinationConnectionId().?;
+    try rotatePeerCid(&conn, 1, 1);
+    const secrets = try protection.deriveInitialSecrets(.v1, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const retire = (try conn.pollProtectedShortDatagram(2 * ms, original, secrets.client)) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(retire);
+    try std.testing.expectEqualSlices(u8, &.{ 0xac, 1 }, retire[1..3]);
+    try ackRetirementPacket(&conn, 0, 3 * ms);
+    try std.testing.expectEqual(@as(usize, 1), conn.active_connection_ids.items.len);
+}
+
+test "CID retirement accepts a late ACK before or after retry without losing a slot" {
+    for ([_]bool{ false, true }) |retry| {
+        var conn = try Connection.init(std.testing.allocator, .client, .{});
+        defer conn.deinit();
+        try rotatePeerCid(&conn, 0, 0);
+        try rotatePeerCid(&conn, 1, 1);
+        var tx: [64]u8 = undefined;
+        _ = (try conn.pollTx(ms, &tx)) orelse return error.TestUnexpectedResult;
+        for (0..3) |_| _ = try conn.recordPacketSentInSpace(.application, 2 * ms, 32);
+        try ackRetirementPacket(&conn, 3, 3 * ms);
+        try std.testing.expectEqualSlices(u64, &.{0}, conn.pending_retire_connection_ids.items);
+        if (retry) _ = (try conn.pollTx(4 * ms, &tx)) orelse return error.TestUnexpectedResult;
+
+        try ackRetirementPacket(&conn, 0, 5 * ms);
+        try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
+        try std.testing.expectEqual(@as(usize, 1), conn.active_connection_ids.items.len);
+        try ackRetirementPacket(&conn, 0, 6 * ms);
+        if (retry) {
+            // The retry is still in flight for congestion control. Losing it
+            // must not requeue an already acknowledged retirement.
+            for (0..3) |_| _ = try conn.recordPacketSentInSpace(.application, 7 * ms, 32);
+            try ackRetirementPacket(&conn, 7, 8 * ms);
+        }
+        for (9..13) |i| try rotatePeerCid(&conn, @intCast(i), @intCast(i));
+        try std.testing.expectEqualSlices(u64, &.{ 1, 9, 10, 11 }, conn.pending_retire_connection_ids.items);
+        try std.testing.expectError(error.InvalidPacket, rotatePeerCid(&conn, 13, 13));
+        try std.testing.expectEqual(ConnectionState.closing, conn.connectionState());
+    }
+}
+
+test "CID retirement recognizes a late ACK range for an intermediate copy" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    try rotatePeerCid(&conn, 1, 1);
+    var tx: [64]u8 = undefined;
+    for (0..2) |round| {
+        const now = @as(i64, @intCast(round * 4 + 1)) * ms;
+        _ = (try conn.pollTx(now, &tx)) orelse return error.TestUnexpectedResult;
+        for (0..3) |_| _ = try conn.recordPacketSentInSpace(.application, now + ms, 32);
+        try ackRetirementPacket(&conn, round * 4 + 3, now + 2 * ms);
+    }
+    _ = (try conn.pollTx(9 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    // ACK 7 and 4, leaving the original (0) and latest copy (8) unacknowledged.
+    try conn.receiveAckInSpace(.application, 10 * ms, .{
+        .largest_acknowledged = 7,
+        .first_ack_range = 0,
+        .ack_delay = 0,
+        .ranges = &.{.{ .gap = 1, .ack_range = 0 }},
+    });
+    try std.testing.expectEqual(@as(usize, 1), conn.active_connection_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
+}
+
+test "late ACKs cancel HANDSHAKE_DONE and CID retirement retries independently" {
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    var tx: [64]u8 = undefined;
+    try server.sendHandshakeDone();
+    _ = (try server.pollTx(0, &tx)) orelse return error.TestUnexpectedResult;
+
+    try rotatePeerCidAt(&server, 0, 0, ms);
+    try rotatePeerCidAt(&server, 1, 1, ms);
+    _ = (try server.pollTx(ms, &tx)) orelse return error.TestUnexpectedResult;
+    for (2..5) |i| {
+        try server.sendPing();
+        _ = (try server.pollTx(@as(i64, @intCast(i)) * ms, &tx)) orelse return error.TestUnexpectedResult;
+    }
+
+    // ACK 4 declares both control packets lost.
+    try ackRetirementPacket(&server, 4, 5 * ms);
+    try std.testing.expect(server.pending_handshake_done);
+    try std.testing.expectEqualSlices(u64, &.{0}, server.pending_retire_connection_ids.items);
+    try ackRetirementPacket(&server, 0, 6 * ms);
+    try std.testing.expect(server.handshake_done_acked);
+    try std.testing.expect(!server.pending_handshake_done);
+    try std.testing.expectEqualSlices(u64, &.{0}, server.pending_retire_connection_ids.items);
+    try ackRetirementPacket(&server, 1, 7 * ms);
+    try std.testing.expectEqual(@as(usize, 0), server.pending_retire_connection_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 1), server.active_connection_ids.items.len);
+}
+
+test "CID retirement retries loss and only releases on application ACK" {
+    var conn = try Connection.init(std.testing.allocator, .client, .{});
+    defer conn.deinit();
+    try rotatePeerCid(&conn, 0, 0);
+    try rotatePeerCid(&conn, 1, 1);
+    var tx: [64]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, conn.pollTx(ms, tx[0..1]));
+    try std.testing.expectEqual(@as(usize, 1), conn.pending_retire_connection_ids.items.len);
+    _ = (try conn.pollTx(ms, &tx)) orelse return error.TestUnexpectedResult;
+    const number = try conn.recordPacketSentInSpace(.handshake, ms, 32);
+    try conn.receiveAckInSpace(.handshake, 2 * ms, .{ .largest_acknowledged = number, .first_ack_range = 0, .ack_delay = 0 });
+    try std.testing.expectEqual(@as(usize, 2), conn.active_connection_ids.items.len);
+    for (0..3) |_| _ = try conn.recordPacketSentInSpace(.application, 2 * ms, 32);
+    try ackRetirementPacket(&conn, 3, 3 * ms);
+    try std.testing.expectEqualSlices(u64, &.{0}, conn.pending_retire_connection_ids.items);
+    const retry = conn.next_packet_number;
+    _ = (try conn.pollTx(4 * ms, &tx)) orelse return error.TestUnexpectedResult;
+    try ackRetirementPacket(&conn, retry, 5 * ms);
+    try std.testing.expectEqual(@as(usize, 1), conn.active_connection_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_retire_connection_ids.items.len);
 }
 
 test "NEW_CONNECTION_ID tracks active peer ids and queues RETIRE_CONNECTION_ID" {

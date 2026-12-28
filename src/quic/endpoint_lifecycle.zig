@@ -1822,7 +1822,7 @@ pub fn EndpointConnectionLifecycleForTuple(comptime Path: type) type {
                                         validation.mtu_validated = challenge_expanded;
                                     }
                                 }
-                                if (options.validate_path_mtu and validation.state == .validated and !validation.mtu_validated) {
+                                if (connection.datagram_authenticated and options.validate_path_mtu and validation.state == .validated and !validation.mtu_validated) {
                                     if (options.path_challenge_data) |token| {
                                         if (!std.mem.eql(u8, &token, &validation.token)) {
                                             const receive_context = connection.datagram_context;
