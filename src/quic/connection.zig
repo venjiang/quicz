@@ -761,6 +761,8 @@ pub const Connection = struct {
     peer_active_connection_id_limit: u64,
     largest_peer_retire_prior_to: u64,
     pending_retire_connection_ids: std.ArrayList(u64),
+    outstanding_retirements: std.ArrayList(Retirement),
+    peer_cid_sequences: PeerCidSequences = .{},
     stored_new_tokens: std.ArrayList([]u8),
     pending_new_tokens: std.ArrayList([]u8),
     retry_token: ?[]u8,
@@ -935,6 +937,7 @@ pub const Connection = struct {
             .peer_active_connection_id_limit = min_active_connection_id_limit,
             .largest_peer_retire_prior_to = 0,
             .pending_retire_connection_ids = .empty,
+            .outstanding_retirements = .empty,
             .stored_new_tokens = .empty,
             .pending_new_tokens = .empty,
             .retry_token = null,
@@ -1052,6 +1055,7 @@ pub const Connection = struct {
         }
         self.local_connection_ids.deinit(self.allocator);
         self.pending_retire_connection_ids.deinit(self.allocator);
+        self.outstanding_retirements.deinit(self.allocator);
         for (self.stored_new_tokens.items) |token| {
             self.allocator.free(token);
         }
@@ -4526,12 +4530,18 @@ pub const Connection = struct {
     fn pollProtectedShortDatagramSelected(
         self: *Connection,
         now_nanos: i64,
-        dcid: []const u8,
+        requested_dcid: []const u8,
         keys: protection.Aes128PacketProtectionKeys,
         key_phase: bool,
         selection: PacketSelection,
         validation_limit: ?usize,
     ) Error!?DatagramOutput {
+        // A receive-and-drain call can still hold the DCID selected before
+        // processing NEW_CONNECTION_ID. Never send on the retired route.
+        const dcid = if (self.isRetiredDestination(requested_dcid))
+            self.peerDestinationConnectionId() orelse return error.InvalidPacket
+        else
+            requested_dcid;
         self.pacing_send_deadline = null;
         errdefer self.pacing_send_deadline = null;
         self.expireIdleState(now_nanos);
@@ -7051,7 +7061,7 @@ pub const Connection = struct {
                 .minimum_datagram_size = if (removed.transmissions == 0) built.datagram.len else @min(removed.minimum_datagram_size, built.datagram.len),
             });
         }
-        if (built.consume_retire_connection_id) _ = self.pending_retire_connection_ids.orderedRemove(0);
+        if (built.consume_retire_connection_id) self.commitRetirement(built.packet_number);
         if (built.new_connection_id_index) |local_index| self.local_connection_ids.items[local_index].sent = true;
         if (built.consume_handshake_done) {
             self.pending_handshake_done = false;
@@ -7305,10 +7315,17 @@ pub const Connection = struct {
     fn classifyNewConnectionIdFrameProcessingCloseError(
         self: *Connection,
         new_connection_id: frame.NewConnectionIdFrame,
+        plan: RetirementPlan,
         frame_type_value: u64,
     ) ?FramePayloadCloseError {
         if (self.sendsZeroLengthDestinationConnectionId()) {
             return semanticCloseError(.protocol_violation, frame_type_value, "connection id zero");
+        }
+        if (plan.sequence_update == .full) {
+            return semanticCloseError(.protocol_violation, frame_type_value, "too many connection id sequence intervals");
+        }
+        if (plan.total > self.config.active_connection_id_limit *| 2) {
+            return semanticCloseError(.connection_id_limit_error, frame_type_value, "connection id retirement limit");
         }
         if (self.findActiveConnectionId(new_connection_id.sequence_number)) |existing| {
             if (!std.mem.eql(u8, existing.connection_id, new_connection_id.connection_id)) {
@@ -7319,6 +7336,7 @@ pub const Connection = struct {
             }
             return null;
         }
+        if (new_connection_id.sequence_number < self.largest_peer_retire_prior_to) return null;
         if (self.findActiveConnectionIdByValue(new_connection_id.connection_id)) |_| {
             return semanticCloseError(.protocol_violation, frame_type_value, "connection id reuse");
         }
@@ -7392,7 +7410,7 @@ pub const Connection = struct {
                     semanticCloseError(.protocol_violation, frame_type_value, "new token")
                 else
                     null,
-                .new_connection_id => |new_connection_id| self.classifyNewConnectionIdFrameProcessingCloseError(new_connection_id, frame_type_value),
+                .new_connection_id => |new_connection_id| self.classifyNewConnectionIdFrameProcessingCloseError(new_connection_id, self.retirementPlan(new_connection_id), frame_type_value),
                 .retire_connection_id => |retire_connection_id| self.classifyRetireConnectionIdFrameProcessingCloseError(retire_connection_id, frame_type_value),
                 .path_response => |path_response| if (!self.ignore_unmatched_path_responses and self.pathResponseChallenge(path_response.data) == null)
                     semanticCloseError(.protocol_violation, frame_type_value, "path response")
@@ -9112,6 +9130,9 @@ pub const Connection = struct {
         if (ack.largest_acknowledged >= packet_space.next_packet_number.*) return error.InvalidPacket;
         if (!ackFrameRangesAreValid(ack)) return error.InvalidPacket;
 
+        // A late ACK can cover a packet already removed by loss detection.
+        if (space == .application) self.acknowledgeRetirements(ack);
+
         var acked_bytes: usize = 0;
         var previous_path_acked_bytes: usize = 0;
         var previous_path_ecn_acked = false;
@@ -9434,6 +9455,7 @@ pub const Connection = struct {
             }
 
             var removed = packet_space.sent_packets.orderedRemove(i);
+            if (packet_space.sent_packets == &self.sent_packets) self.retryRetirement(removed.packet_number);
             result.recordLostPacket(removed, packet_space.first_rtt_sample_sent_time_nanos.*, path_first_packet_number);
             removed.deinit(self.allocator);
         }
@@ -10066,7 +10088,7 @@ pub const Connection = struct {
         const written = out.getWritten();
         std.debug.assert(written.len == encoded_len);
 
-        _ = self.pending_retire_connection_ids.orderedRemove(0);
+        self.commitRetirement(packet_number);
         if (include_ack) self.pending_ack_largest = null;
         self.next_packet_number = std.math.add(u64, packet_number, 1) catch return error.Internal;
         self.recordAckElicitingSendInSpace(.application, written.len);
@@ -10857,51 +10879,193 @@ pub const Connection = struct {
         return false;
     }
 
-    fn queueRetireConnectionId(self: *Connection, sequence_number: u64) Error!void {
-        for (self.pending_retire_connection_ids.items) |queued_sequence_number| {
-            if (queued_sequence_number == sequence_number) return;
-        }
-        self.pending_retire_connection_ids.append(self.allocator, sequence_number) catch return error.OutOfMemory;
+    fn isRetiredDestination(self: *Connection, dcid: []const u8) bool {
+        if (self.largest_peer_retire_prior_to == 0) return false;
+        if (self.findActiveConnectionIdByValue(dcid)) |id| return id.retired;
+        const initial = self.peer_initial_source_connection_id orelse return false;
+        return std.mem.eql(u8, dcid, initial);
     }
 
-    fn retireConnectionIdsBefore(self: *Connection, retire_prior_to: u64) Error!void {
-        for (self.active_connection_ids.items) |*active_id| {
-            if (active_id.sequence_number >= retire_prior_to or active_id.retired) continue;
-            active_id.retired = true;
-            try self.queueRetireConnectionId(active_id.sequence_number);
+    // Keep the original transmission and the most recent retries. A lost
+    // packet no longer counts toward bytes in flight but can still be ACKed.
+    const Retirement = struct {
+        sequence_number: u64,
+        packets: [ReceivedPacketRanges.max_ranges]u64 = undefined,
+        count: usize = 0,
+
+        fn record(self: *Retirement, packet_number: u64) void {
+            if (self.count == self.packets.len) {
+                std.mem.copyForwards(u64, self.packets[1 .. self.count - 1], self.packets[2..]);
+                self.count -= 1;
+            }
+            self.packets[self.count] = packet_number;
+            self.count += 1;
+        }
+
+        fn acknowledged(self: *const Retirement, ack: frame.AckFrame) bool {
+            for (self.packets[0..self.count]) |number| {
+                if (ackFrameContains(ack, number)) return true;
+            }
+            return false;
+        }
+    };
+
+    // Peer CID sequences outlive retirement ACKs (RFC 9000 section 19.15).
+    // A gap can still contain an ID that the peer has never delivered.
+    const PeerCidSequences = struct {
+        const Interval = struct { first: u64, last: u64 };
+        const Update = union(enum) { duplicate, full, insert: usize, extend: usize, merge: usize };
+
+        intervals: [64]Interval = undefined,
+        count: usize = 0,
+
+        // Intervals are ascending and inclusive. QUIC sequence numbers are
+        // 62-bit integers, so checking either adjacent value cannot overflow.
+        fn plan(self: *const PeerCidSequences, seq: u64) Update {
+            for (self.intervals[0..self.count], 0..) |interval, i| {
+                if (seq > interval.last + 1) continue;
+                if (seq + 1 < interval.first) {
+                    return if (self.count == self.intervals.len) .full else .{ .insert = i };
+                }
+                if (seq >= interval.first and seq <= interval.last) return .duplicate;
+                if (seq > interval.last and i + 1 < self.count and self.intervals[i + 1].first == seq + 1)
+                    return .{ .merge = i };
+                return .{ .extend = i };
+            }
+            return if (self.count == self.intervals.len) .full else .{ .insert = self.count };
+        }
+
+        fn commit(self: *PeerCidSequences, seq: u64, update: Update) void {
+            switch (update) {
+                .duplicate => {},
+                .full => unreachable,
+                .insert => |i| {
+                    std.mem.copyBackwards(Interval, self.intervals[i + 1 .. self.count + 1], self.intervals[i..self.count]);
+                    self.intervals[i] = .{ .first = seq, .last = seq };
+                    self.count += 1;
+                },
+                .extend => |i| {
+                    self.intervals[i].first = @min(self.intervals[i].first, seq);
+                    self.intervals[i].last = @max(self.intervals[i].last, seq);
+                },
+                .merge => |i| {
+                    self.intervals[i].last = self.intervals[i + 1].last;
+                    std.mem.copyForwards(Interval, self.intervals[i + 1 .. self.count - 1], self.intervals[i + 2 .. self.count]);
+                    self.count -= 1;
+                },
+            }
+        }
+    };
+
+    const RetirementPlan = struct {
+        sequence_update: PeerCidSequences.Update,
+        total: usize,
+        retire_initial: bool = false,
+        retire_late: bool = false,
+    };
+
+    // RFC 9000 sections 5.1.2 and 19.15. Count each sequence once, including
+    // the handshake CID (sequence zero) and late announcements below the floor.
+    fn retirementPlan(self: *Connection, incoming: frame.NewConnectionIdFrame) RetirementPlan {
+        var plan = RetirementPlan{
+            .sequence_update = self.peer_cid_sequences.plan(incoming.sequence_number),
+            .total = self.outstanding_retirements.items.len,
+        };
+        if (incoming.sequence_number < self.largest_peer_retire_prior_to) {
+            plan.retire_late = plan.sequence_update != .duplicate;
+            plan.total += @intFromBool(plan.retire_late);
+        } else if (incoming.retire_prior_to > self.largest_peer_retire_prior_to) {
+            plan.retire_initial = self.largest_peer_retire_prior_to == 0 and
+                self.peer_initial_source_connection_id != null and self.findActiveConnectionId(0) == null;
+            plan.total += @intFromBool(plan.retire_initial);
+            for (self.active_connection_ids.items) |id| {
+                if (!id.retired and id.sequence_number < incoming.retire_prior_to) plan.total += 1;
+            }
+        }
+        return plan;
+    }
+
+    fn queueRetirement(self: *Connection, sequence_number: u64) void {
+        self.outstanding_retirements.appendAssumeCapacity(.{ .sequence_number = sequence_number });
+        self.pending_retire_connection_ids.appendAssumeCapacity(sequence_number);
+    }
+
+    fn commitRetirement(self: *Connection, packet_number: u64) void {
+        const seq = self.pending_retire_connection_ids.orderedRemove(0);
+        for (self.outstanding_retirements.items) |*entry| {
+            if (entry.sequence_number == seq) return entry.record(packet_number);
+        }
+        unreachable;
+    }
+
+    fn retryRetirement(self: *Connection, packet_number: u64) void {
+        for (self.outstanding_retirements.items) |*entry| {
+            if (entry.count == 0 or entry.packets[entry.count - 1] != packet_number) continue;
+            self.pending_retire_connection_ids.appendAssumeCapacity(entry.sequence_number);
+            return;
         }
     }
 
-    fn receiveNewConnectionIdFrame(self: *Connection, new_connection_id: frame.NewConnectionIdFrame) Error!void {
-        if (self.sendsZeroLengthDestinationConnectionId()) return error.InvalidPacket;
-        if (new_connection_id.retire_prior_to > new_connection_id.sequence_number) return error.InvalidPacket;
-        self.largest_peer_retire_prior_to = @max(self.largest_peer_retire_prior_to, new_connection_id.retire_prior_to);
-        try self.retireConnectionIdsBefore(new_connection_id.retire_prior_to);
+    fn acknowledgeRetirements(self: *Connection, ack: frame.AckFrame) void {
+        var i: usize = 0;
+        while (i < self.outstanding_retirements.items.len) {
+            if (!self.outstanding_retirements.items[i].acknowledged(ack)) {
+                i += 1;
+                continue;
+            }
+            const seq = self.outstanding_retirements.swapRemove(i).sequence_number;
+            if (std.mem.indexOfScalar(u64, self.pending_retire_connection_ids.items, seq)) |queued| {
+                _ = self.pending_retire_connection_ids.orderedRemove(queued);
+            }
+            // A late NEW_CONNECTION_ID below Retire Prior To has no stored CID.
+            for (self.active_connection_ids.items, 0..) |id, index| {
+                if (id.sequence_number != seq or !id.retired) continue;
+                self.allocator.free(self.active_connection_ids.swapRemove(index).connection_id);
+                break;
+            }
+        }
+    }
 
-        if (self.findActiveConnectionId(new_connection_id.sequence_number)) |existing| {
-            if (!std.mem.eql(u8, existing.connection_id, new_connection_id.connection_id)) return error.InvalidPacket;
-            if (!statelessResetTokensEqual(existing.stateless_reset_token, new_connection_id.stateless_reset_token)) return error.InvalidPacket;
+    fn receiveNewConnectionIdFrame(self: *Connection, incoming: frame.NewConnectionIdFrame) Error!void {
+        if (incoming.retire_prior_to > incoming.sequence_number) return error.InvalidPacket;
+        // Seed the authenticated handshake ID before the first announcement.
+        if (self.peer_initial_source_connection_id != null and self.peer_cid_sequences.count == 0)
+            self.peer_cid_sequences.commit(0, .{ .insert = 0 });
+        const plan = self.retirementPlan(incoming);
+        if (self.classifyNewConnectionIdFrameProcessingCloseError(incoming, plan, @intFromEnum(frame.FrameType.new_connection_id)) != null)
+            return error.InvalidPacket;
+
+        // Reserve all storage before changing the floor or retiring any ID.
+        // Moving a notification between queued and in-flight cannot allocate.
+        self.pending_retire_connection_ids.ensureTotalCapacity(self.allocator, plan.total) catch return error.OutOfMemory;
+        self.outstanding_retirements.ensureTotalCapacity(self.allocator, plan.total) catch return error.OutOfMemory;
+        const late = incoming.sequence_number < self.largest_peer_retire_prior_to;
+        const owned = if (!late and self.findActiveConnectionId(incoming.sequence_number) == null) blk: {
+            self.active_connection_ids.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+            break :blk self.allocator.dupe(u8, incoming.connection_id) catch return error.OutOfMemory;
+        } else null;
+
+        self.peer_cid_sequences.commit(incoming.sequence_number, plan.sequence_update);
+        if (late) {
+            if (plan.retire_late) self.queueRetirement(incoming.sequence_number);
             return;
         }
-
-        if (new_connection_id.sequence_number < self.largest_peer_retire_prior_to) {
-            try self.queueRetireConnectionId(new_connection_id.sequence_number);
-            return;
+        if (incoming.retire_prior_to > self.largest_peer_retire_prior_to) {
+            if (plan.retire_initial) self.queueRetirement(0);
+            for (self.active_connection_ids.items) |*id| {
+                if (id.retired or id.sequence_number >= incoming.retire_prior_to) continue;
+                self.queueRetirement(id.sequence_number);
+                id.retired = true;
+            }
+            self.largest_peer_retire_prior_to = incoming.retire_prior_to;
         }
-
-        if (self.findActiveConnectionIdByValue(new_connection_id.connection_id)) |_| return error.InvalidPacket;
-        if (self.activeStatelessResetTokenValueExists(new_connection_id.stateless_reset_token)) return error.InvalidPacket;
-        if (self.activeConnectionIdCount() >= self.config.active_connection_id_limit) return error.InvalidPacket;
-
-        const owned_connection_id = self.allocator.alloc(u8, new_connection_id.connection_id.len) catch return error.OutOfMemory;
-        errdefer self.allocator.free(owned_connection_id);
-        @memcpy(owned_connection_id, new_connection_id.connection_id);
-
-        self.active_connection_ids.append(self.allocator, .{
-            .sequence_number = new_connection_id.sequence_number,
-            .connection_id = owned_connection_id,
-            .stateless_reset_token = new_connection_id.stateless_reset_token,
-        }) catch return error.OutOfMemory;
+        if (owned) |cid| {
+            self.active_connection_ids.appendAssumeCapacity(.{
+                .sequence_number = incoming.sequence_number,
+                .connection_id = cid,
+                .stateless_reset_token = incoming.stateless_reset_token,
+            });
+        }
     }
 
     fn receiveRetireConnectionIdFrame(self: *Connection, retire_connection_id: frame.RetireConnectionIdFrame) Error!void {

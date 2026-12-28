@@ -162,7 +162,12 @@ pub const Config = struct {
     /// QUIC stacks. Production servers with 100+ concurrent connections
     /// should set 20–30.
     pto_jitter_percentage: u8 = 0,
-    /// Maximum active peer-issued connection IDs tracked by the connection skeleton.
+    /// Maximum number of active peer-issued connection IDs. The connection
+    /// allows twice this many queued and unacknowledged retirements combined.
+    /// The close-on-error receive path signals CONNECTION_ID_LIMIT_ERROR
+    /// if a new retirement would exceed this limit (RFC 9000 section 5.1.2).
+    /// Separately, a new peer ID that would create a 65th disjoint sequence
+    /// interval triggers PROTOCOL_VIOLATION. Adjacent IDs share an interval.
     active_connection_id_limit: u64 = min_active_connection_id_limit,
     /// QUIC version advertised as this endpoint's chosen version.
     ///
