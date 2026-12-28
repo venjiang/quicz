@@ -51490,6 +51490,38 @@ test "processProtectedLongDatagramInSpace rejects oversized UDP datagram before 
     try std.testing.expectEqual(@as(?u64, null), client.pendingAckLargest(.handshake));
 }
 
+test "processProtectedLongDatagram releases the pending Initial CID when a coalesced close starts draining" {
+    const allocator = std.testing.allocator;
+    var client = try Connection.init(allocator, .client, .{});
+    defer client.deinit();
+    const keys = (try protection.deriveInitialSecrets(.v1, "original")).server;
+    var packets: [256]u8 = undefined;
+    var used: usize = 0;
+    // A transport close followed by an Initial carrying PING and padding.
+    for ([_]packet.PacketType{ .handshake, .initial }) |kind| {
+        const payload: []const u8 = if (kind == .handshake) &.{ 0x1c, 0, 0, 0 } else &.{ 1, 0, 0, 0 };
+        const datagram = try protection.protectLongPacketAes128(allocator, .{
+            .version = .v1,
+            .dcid = "host",
+            .scid = "peer",
+            .packet_type = kind,
+            .token = "",
+            .packet_number = 0,
+            .payload_length = 0,
+        }, try packet.encodePacketNumberForHeader(0, null), keys, payload);
+        defer allocator.free(datagram);
+        @memcpy(packets[used..][0..datagram.len], datagram);
+        used += datagram.len;
+    }
+    try std.testing.expectEqual(2, try client.processProtectedLongDatagram(0, .{
+        .initial = keys,
+        .handshake = keys,
+    }, packets[0..used]));
+    try std.testing.expectEqual(ConnectionState.draining, client.connectionState());
+    try std.testing.expect(client.peer_initial_source_connection_id == null);
+    try std.testing.expectEqual(0, client.nextPeerPacketNumber(.initial));
+}
+
 test "processProtectedLongDatagram routes coalesced Initial and Handshake packets" {
     const original_dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
     const client_scid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
@@ -56759,6 +56791,170 @@ test "processDatagram queues ACK for ack-eliciting payloads" {
     try std.testing.expectEqual(@as(usize, 0), client.recovery_state.bytes_in_flight);
     try std.testing.expectEqual(@as(?u64, 50_000_000), client.recovery_state.latest_rtt_ns);
     try std.testing.expectEqual(@as(?[]u8, null), try client.pollTx(70 * ms, &datagram));
+}
+
+fn challengesForResponseLimit(buf: []u8, count: usize) ![]const u8 {
+    var out = buffer.fixedWriter(buf);
+    for (0..count) |index| {
+        const token: u8 = @intCast(index);
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+    }
+    return out.getWritten();
+}
+
+test "PATH_RESPONSE capacity drops a whole packet and accepts duplicate challenges at the limit" {
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    var buf: [640]u8 = undefined;
+    try server.processDatagram(0, try challengesForResponseLimit(&buf, 65));
+    try std.testing.expectEqual(@as(usize, 0), server.pending_path_responses.items.len);
+    try std.testing.expectEqual(@as(?u64, null), server.pendingAckLargest(.application));
+
+    try server.processDatagramOrClose(ms, try challengesForResponseLimit(&buf, 63));
+    var out = buffer.fixedWriter(&buf);
+    const credit = server.peer_max_data + 1;
+    try frame.encodeFrame(out.writer(), .{ .max_data = .{ .maximum_data = credit } });
+    for ([_]u8{ 0, 63, 63 }) |token| {
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+    }
+    try server.processDatagramOrClose(2 * ms, out.getWritten());
+    try std.testing.expectEqual(credit, server.peer_max_data);
+    try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+    try server.processDatagramOrClose(3 * ms, out.getWritten());
+    try std.testing.expectEqual(@as(?u64, 2), server.pendingAckLargest(.application));
+    try server.processDatagramOrClose(4 * ms, &.{1});
+    try std.testing.expectEqual(@as(?u64, 3), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+}
+
+test "PATH_RESPONSE capacity preserves packet number, key phase and flow credit until retry" {
+    const secrets = try protection.deriveInitialSecrets(.v1, "response-limit");
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    try server.confirmHandshake();
+    try server.installOneRttTrafficSecrets(.{ .local = secrets.server.secret, .peer = secrets.client.secret });
+    var buf: [640]u8 = undefined;
+    try server.processDatagram(0, try challengesForResponseLimit(&buf, 63));
+    var out = buffer.fixedWriter(&buf);
+    const credit = server.peer_max_data;
+    try frame.encodeFrame(out.writer(), .{ .max_data = .{ .maximum_data = credit + 1 } });
+    for ([_]u8{ 63, 64 }) |token| {
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+    }
+    var sender = protection.Aes128KeyPhaseState.init(secrets.client, false);
+    sender.initiateKeyUpdate();
+    const incoming = try protection.protectShortPacketAes128(std.testing.allocator, .{
+        .dcid = "host",
+        .key_phase = sender.currentKeyPhase(),
+        .packet_number = 1,
+    }, try packet.encodePacketNumberForHeader(1, null), sender.currentKeys(), out.getWritten());
+    defer std.testing.allocator.free(incoming);
+    try server.processProtectedShortDatagramWithInstalledKeysOrClose(ms, 4, incoming);
+    try std.testing.expectEqual(credit, server.peer_max_data);
+    try std.testing.expectEqual(@as(usize, 63), server.pending_path_responses.items.len);
+    try std.testing.expectEqual(@as(?u64, 0), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(u64, 1), server.nextPeerPacketNumber(.application));
+    try std.testing.expectEqual(@as(?bool, false), server.peerOneRttKeyPhase());
+    try std.testing.expectEqual(@as(?bool, false), server.localOneRttKeyPhase());
+    try std.testing.expectEqual(@as(?i64, null), server.oneRttKeyDiscardDeadline());
+
+    var sent: [64]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, server.pollTx(2 * ms, sent[0..1]));
+    try std.testing.expectEqual(@as(usize, 63), server.pending_path_responses.items.len);
+    _ = (try server.pollTx(3 * ms, &sent)) orelse return error.TestUnexpectedResult;
+    try server.processProtectedShortDatagramWithInstalledKeysOrClose(4 * ms, 4, incoming);
+    try std.testing.expectEqual(credit + 1, server.peer_max_data);
+    try std.testing.expectEqual(@as(?u64, 1), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(u64, 2), server.nextPeerPacketNumber(.application));
+    try std.testing.expectEqual(@as(?bool, true), server.peerOneRttKeyPhase());
+    try std.testing.expectEqual(@as(?bool, true), server.localOneRttKeyPhase());
+    try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+    for (server.pending_path_responses.items, 1..) |reply, i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), reply.data[0]);
+    }
+
+    const deadline = server.oneRttKeyDiscardDeadline();
+    _ = (try server.pollTx(5 * ms, &sent)) orelse return error.TestUnexpectedResult;
+    try server.processProtectedShortDatagramWithInstalledKeysOrClose(6 * ms, 4, incoming);
+    try std.testing.expectEqual(@as(usize, 63), server.pending_path_responses.items.len);
+    try std.testing.expectEqual(@as(?u64, null), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(deadline, server.oneRttKeyDiscardDeadline());
+}
+
+test "PATH_RESPONSE capacity leaves protected zero RTT retryable" {
+    const secrets = try protection.deriveInitialSecrets(.v1, "response-limit");
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    var buf: [640]u8 = undefined;
+    const incoming = try protection.protectLongPacketAes128(std.testing.allocator, .{
+        .version = .v1,
+        .dcid = "host",
+        .scid = "peer",
+        .packet_type = .zero_rtt,
+        .token = &.{},
+        .packet_number = 0,
+        .payload_length = 0,
+    }, try packet.encodePacketNumberForHeader(0, null), secrets.client, try challengesForResponseLimit(&buf, 65));
+    defer std.testing.allocator.free(incoming);
+    try server.processProtectedZeroRttDatagramOrClose(ms, secrets.client, incoming);
+    try std.testing.expectEqual(@as(u64, 0), server.nextPeerPacketNumber(.application));
+    try std.testing.expectEqual(@as(?u64, null), server.pendingAckLargest(.application));
+    try std.testing.expectEqual(@as(usize, 0), server.pending_path_responses.items.len);
+}
+
+test "PATH_RESPONSE capacity preserves route credit and service output across paths" {
+    const secrets = try protection.deriveInitialSecrets(.v1, "response-limit");
+    const serving = endpoint.Udp4Tuple{
+        .local = endpoint.Udp4Address.init(.{ 127, 0, 0, 1 }, 4433),
+        .remote = endpoint.Udp4Address.init(.{ 127, 0, 0, 1 }, 50_000),
+    };
+    const candidate = endpoint.Udp4Tuple{ .local = serving.local, .remote = endpoint.Udp4Address.init(.{ 127, 0, 0, 1 }, 50_001) };
+    var lifecycle = EndpointConnectionLifecycle.init(std.testing.allocator);
+    defer lifecycle.deinit();
+    try lifecycle.registerConnectionId(3, "host", serving, .{});
+    var server = try Connection.init(std.testing.allocator, .server, .{});
+    defer server.deinit();
+    try server.validatePeerAddress();
+    try server.confirmHandshake();
+    try server.installOneRttTrafficSecrets(.{ .local = secrets.server.secret, .peer = secrets.client.secret });
+    var buf: [640]u8 = undefined;
+    const initial = try protection.protectShortPacketAes128(std.testing.allocator, .{
+        .dcid = "host",
+        .key_phase = false,
+        .packet_number = 0,
+    }, try packet.encodePacketNumberForHeader(0, null), secrets.client, try challengesForResponseLimit(&buf, 64));
+    defer std.testing.allocator.free(initial);
+    try server.processProtectedShortDatagramWithInstalledKeysFromPathOrClose(ms, 4, initial, .{ .ipv4 = candidate });
+
+    const options = EndpointFeedInstalledKeyDatagramOptions{
+        .space = .application,
+        .out = &.{},
+        .unpredictable_prefix = &.{},
+        .supported_versions = &.{.v1},
+    };
+    for ([_]endpoint.Udp4Tuple{ candidate, serving, candidate }, [_]u8{ 64, 0, 0 }, 0..) |path, token, i| {
+        var out = buffer.fixedWriter(&buf);
+        try frame.encodeFrame(out.writer(), .{ .path_challenge = .{ .data = @splat(token) } });
+        const incoming = try protection.protectShortPacketAes128(std.testing.allocator, .{
+            .dcid = "host",
+            .key_phase = false,
+            .packet_number = 1 + i,
+        }, try packet.encodePacketNumberForHeader(1 + i, null), secrets.client, out.getWritten());
+        defer std.testing.allocator.free(incoming);
+        _ = try lifecycle.feedDatagramWithInstalledKeysAndUpdatePathOrClose(3, &server, path, @intCast((2 + i) * ms), incoming, options);
+        try std.testing.expectEqual(@as(usize, 64), server.pending_path_responses.items.len);
+        try std.testing.expectEqual(@as(u64, if (i == 2) 4 else 1), server.nextPeerPacketNumber(.application));
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 2)), lifecycle.probe_allowances.count());
+        if (i == 0) {
+            try server.sendOnStream(try server.openStream(), "service", true);
+            const output = (try lifecycle.pollDatagramOnPath(3, &server, 2 * ms, .{ .space = .application, .destination_connection_id = "peer" }, serving)) orelse return error.TestUnexpectedResult;
+            defer std.testing.allocator.free(output.datagram);
+            try std.testing.expect(output.path.eql(serving));
+            try std.testing.expectEqual(@as(usize, 0), server.send_queue.items.len);
+        }
+    }
 }
 
 test "PATH_CHALLENGE queues PATH_RESPONSE with pending ACK" {

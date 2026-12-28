@@ -160,6 +160,7 @@ const min_initial_udp_datagram_len = protocol_limits.min_initial_udp_datagram_le
 const min_active_connection_id_limit = protocol_limits.min_active_connection_id_limit;
 const close_state_pto_multiplier = protocol_limits.close_state_pto_multiplier;
 const max_path_challenge_transmissions = protocol_limits.max_path_challenge_transmissions;
+const max_pending_path_responses = 64;
 const packet_threshold_loss_gap = protocol_limits.packet_threshold_loss_gap;
 const anti_amplification_multiplier = protocol_limits.anti_amplification_multiplier;
 
@@ -3728,7 +3729,7 @@ pub const Connection = struct {
         now_nanos: i64,
         datagram: []const u8,
     ) Error!void {
-        try self.processFramesInSpaceNoSnapshot(
+        _ = try self.processFramesInSpaceNoSnapshot(
             space,
             defaultFramePacketTypeForSpace(space),
             now_nanos,
@@ -4019,7 +4020,7 @@ pub const Connection = struct {
             null;
         errdefer if (pending_peer_initial_scid) |cid| self.allocator.free(cid);
 
-        try self.processDatagramInSpaceWithPacketTypeMaybeClose(
+        const accepted = try self.processDatagramInSpaceWithPacketTypeMaybeClose(
             route.space,
             route.frame_packet_type,
             now_nanos,
@@ -4027,6 +4028,10 @@ pub const Connection = struct {
             close_on_frame_payload_error,
             decoded.packet.header.packet_number,
         );
+        if (!accepted) {
+            if (pending_peer_initial_scid) |cid| self.allocator.free(cid);
+            return;
+        }
         const packet_space_after = self.packetNumberSpace(route.space);
         _ = try self.recordReceivedPacketNumber(packet_space_after, decoded.packet.header.packet_number);
         if (pending_original_destination_dcid) |cid| {
@@ -4198,7 +4203,7 @@ pub const Connection = struct {
         };
         defer protection.deinitProtectedShortPacket(&decoded, self.allocator);
 
-        try self.processDecodedProtectedShortDatagram(now_nanos, &decoded, datagram.len, close_on_frame_payload_error);
+        _ = try self.processDecodedProtectedShortDatagram(now_nanos, &decoded, datagram.len, close_on_frame_payload_error);
     }
 
     /// Remove 1-RTT short-header packet protection with current/next key phases.
@@ -4263,7 +4268,7 @@ pub const Connection = struct {
         };
         defer protection.deinitProtectedShortPacket(&decoded, self.allocator);
 
-        try self.processDecodedProtectedShortDatagram(now_nanos, &decoded, datagram.len, close_on_frame_payload_error);
+        _ = try self.processDecodedProtectedShortDatagram(now_nanos, &decoded, datagram.len, close_on_frame_payload_error);
     }
 
     /// Remove 1-RTT short-header packet protection with caller-owned key state.
@@ -4340,7 +4345,8 @@ pub const Connection = struct {
         };
         defer protection.deinitProtectedShortPacket(&decoded, self.allocator);
 
-        try self.processDecodedProtectedShortDatagram(now_nanos, &decoded, datagram.len, close_on_frame_payload_error);
+        const accepted = try self.processDecodedProtectedShortDatagram(now_nanos, &decoded, datagram.len, close_on_frame_payload_error);
+        if (!accepted) return;
         // Only a packet that authenticated against the `next` key generation
         // signals a peer-initiated key update; a delayed packet opened with the
         // retained `previous` key must not advance key-phase state, even though
@@ -4449,14 +4455,14 @@ pub const Connection = struct {
         decoded: *const protection.DecodedProtectedShortPacket,
         datagram_len: usize,
         close_on_frame_payload_error: bool,
-    ) Error!void {
+    ) Error!bool {
         if (decoded.len != datagram_len) return error.InvalidPacket;
         if (self.datagram_context != null) self.datagram_authenticated = true;
         const packet_space = self.packetNumberSpace(.application);
         // Duplicate or below-window 1-RTT packets are discarded per
         // RFC 9000 §13.1, not connection errors.
-        if (!packet_space.received_packet_ranges.canRecord(decoded.packet.header.packet_number)) return;
-        try self.processDatagramInSpaceWithPacketTypeMaybeClose(
+        if (!packet_space.received_packet_ranges.canRecord(decoded.packet.header.packet_number)) return false;
+        const accepted = try self.processDatagramInSpaceWithPacketTypeMaybeClose(
             .application,
             .one_rtt,
             now_nanos,
@@ -4464,12 +4470,17 @@ pub const Connection = struct {
             close_on_frame_payload_error,
             decoded.packet.header.packet_number,
         );
+        if (!accepted) {
+            if (self.datagram_context != null) self.datagram_authenticated = false;
+            return false;
+        }
         const packet_space_after = self.packetNumberSpace(.application);
         _ = try self.recordReceivedPacketNumber(packet_space_after, decoded.packet.header.packet_number);
         if (self.side == .server) {
             self.discardZeroRttProtectionKeyState();
         }
         self.updateSpinBitAfterReceivedShortPacket(decoded.packet.header.spin_bit);
+        return true;
     }
 
     /// Return one protected 1-RTT short-header datagram for Application frames.
@@ -7080,7 +7091,7 @@ pub const Connection = struct {
         now_nanos: i64,
         datagram: []const u8,
     ) Error!void {
-        try self.processFramesInSpaceNoSnapshot(
+        _ = try self.processFramesInSpaceNoSnapshot(
             packetNumberSpaceForFramePacketType(packet_type),
             packet_type,
             now_nanos,
@@ -7452,7 +7463,7 @@ pub const Connection = struct {
         datagram: []const u8,
         close_on_frame_payload_error: bool,
         received_packet_number: ?u64,
-    ) Error!void {
+    ) Error!bool {
         if (close_on_frame_payload_error) {
             if (try classifyFramePayloadCloseError(packet_type, datagram, self.allocator)) |close| {
                 try self.closeConnection(
@@ -7463,7 +7474,7 @@ pub const Connection = struct {
                 return error.InvalidPacket;
             }
 
-            self.processFramesInSpaceNoSnapshot(space, packet_type, now_nanos, datagram, received_packet_number) catch |err| {
+            return self.processFramesInSpaceNoSnapshot(space, packet_type, now_nanos, datagram, received_packet_number) catch |err| {
                 switch (err) {
                     error.InvalidPacket, error.InvalidStream => {
                         if (try self.classifyFrameProcessingCloseError(packet_type, datagram)) |close| {
@@ -7479,11 +7490,11 @@ pub const Connection = struct {
                 }
                 return err;
             };
-            return;
         }
         return self.processFramesInSpaceNoSnapshot(space, packet_type, now_nanos, datagram, received_packet_number);
     }
 
+    /// Return false for a discarded packet. Callers must skip receive-side commits.
     /// Process decoded frames without transactional snapshot/rollback.
     ///
     /// Used by the close-on-error path where frame errors close the connection
@@ -7496,11 +7507,13 @@ pub const Connection = struct {
         now_nanos: i64,
         datagram: []const u8,
         received_packet_number: ?u64,
-    ) Error!void {
-        if (!try self.prepareInboundDatagramProcessing(now_nanos)) return;
+    ) Error!bool {
+        if (!try self.prepareInboundDatagramProcessing(now_nanos)) return false;
         if (datagram.len == 0 or datagram.len > self.config.max_datagram_size) return error.InvalidPacket;
         const packet_space = self.packetNumberSpace(space);
         if (packet_space.discarded.*) return error.InvalidPacket;
+
+        if (space == .application and !try self.pathResponsesFit(datagram)) return false;
 
         var ack_eliciting = false;
         var non_probing = false;
@@ -7579,6 +7592,7 @@ pub const Connection = struct {
         if (packet_type == .one_rtt and received_packet_number != null) {
             self.last_one_rtt_non_probing = non_probing;
         }
+        return true;
     }
     /// Return the next frame-payload datagram for a selected packet number space.
     ///
@@ -11051,16 +11065,50 @@ pub const Connection = struct {
         self.peer_max_streams_uni = @max(self.peer_max_streams_uni, max_streams.maximum_streams);
     }
 
-    fn receivePathChallengeFrame(self: *Connection, path_challenge: frame.PathChallengeFrame) Error!void {
+    fn hasPendingPathResponse(self: *const Connection, token: [8]u8) bool {
         for (self.pending_path_responses.items) |response| {
-            if (!std.mem.eql(u8, &response.data, &path_challenge.data)) continue;
-            if (self.datagram_context == null) return;
+            if (!std.mem.eql(u8, &response.data, &token)) continue;
+            const current = self.datagram_context orelse return true;
             if (response.context) |queued| {
-                if (self.datagram_context) |current| {
-                    if (queued.path.eql(current.path)) return;
-                }
+                if (queued.path.eql(current.path)) return true;
             }
         }
+        return false;
+    }
+
+    /// Reject the entire packet before processing any frames if its distinct
+    /// challenges cannot all be answered (RFC 9000 §§8.2.2, 13.1, 21.9).
+    fn pathResponsesFit(self: *const Connection, payload: []const u8) Error!bool {
+        const available = max_pending_path_responses - self.pending_path_responses.items.len;
+        // Both bounds can overcount challenges. Only decode if neither proves a fit.
+        if (payload.len / pathChallengeFrameWireLen() <= available) return true;
+        if (std.mem.countScalar(u8, payload, @intFromEnum(frame.FrameType.path_challenge)) <= available) return true;
+
+        // All frames in this packet have the same origin.
+        var tokens: [max_pending_path_responses]u64 = undefined;
+        var count: usize = 0;
+        var offset: usize = 0;
+        while (offset < payload.len) {
+            var decoded = frame.decodeFrameSliceBorrowing(payload[offset..], self.allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidPacket,
+            };
+            defer frame.deinitFrameBorrowing(&decoded.frame, self.allocator);
+            offset += decoded.len;
+            if (decoded.frame != .path_challenge) continue;
+            const token = decoded.frame.path_challenge.data;
+            if (self.hasPendingPathResponse(token)) continue;
+            if (std.mem.findScalar(u64, tokens[0..count], @bitCast(token)) != null) continue;
+            if (count == available) return false;
+            tokens[count] = @bitCast(token);
+            count += 1;
+        }
+        return true;
+    }
+
+    fn receivePathChallengeFrame(self: *Connection, path_challenge: frame.PathChallengeFrame) Error!void {
+        if (self.hasPendingPathResponse(path_challenge.data)) return;
+        std.debug.assert(self.pending_path_responses.items.len < max_pending_path_responses);
         self.pending_path_responses.append(self.allocator, .{
             .data = path_challenge.data,
             .context = self.datagram_context,

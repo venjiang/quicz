@@ -205,6 +205,12 @@ queued responses with a caller-supplied IPv4 or IPv6 tuple. The queue owns
 a value copy, including IPv6 scope IDs. Known origins deduplicate by token
 and complete tuple. Legacy receive retains token-only deduplication.
 
+Each connection can queue up to 64 responses. Duplicate challenges use no
+additional slots. If a packet needs more slots than are available, the
+connection discards the entire packet before it processes any frames.
+It does not acknowledge the packet or record its packet number.
+The peer can retry after the connection sends queued responses.
+
 `pollProtectedShortDatagramWithInstalledKeysAndOrigin` returns protected
 bytes and the origin of a consumed response. Ordinary, close and
 unannotated output have no response origin. The caller owns the returned
