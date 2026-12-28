@@ -826,6 +826,8 @@ pub const Connection = struct {
     pending_stop_sending: std.ArrayList(frame.StopSendingFrame),
     send_streams: std.ArrayList(SendStreamState),
     recv_streams: std.ArrayList(RecvStreamState),
+    /// The runtime clears this after delivering newly readable streams.
+    stream_delivery_pending: bool = false,
     spin_bit_value: bool,
     local_handshake_keys: ?protection.Aes128PacketProtectionKeys,
     peer_handshake_keys: ?protection.Aes128PacketProtectionKeys,
@@ -7551,9 +7553,15 @@ pub const Connection = struct {
                 .path_challenge => |path_challenge| try self.receivePathChallengeFrame(path_challenge),
                 .path_response => |path_response| try self.receivePathResponseFrame(path_response),
                 .stop_sending => |stop_sending| try self.receiveStopSendingFrame(stop_sending),
-                .reset_stream => |reset_stream| try self.receiveResetStreamFrame(reset_stream),
+                .reset_stream => |reset_stream| {
+                    try self.receiveResetStreamFrame(reset_stream);
+                    self.stream_delivery_pending = true;
+                },
                 .crypto => |crypto| try self.receiveCryptoFrame(space, crypto),
-                .stream => |stream_frame| try self.receiveStreamFrame(stream_frame),
+                .stream => |stream_frame| {
+                    try self.receiveStreamFrame(stream_frame);
+                    self.stream_delivery_pending = true;
+                },
                 .new_connection_id => |new_connection_id| try self.receiveNewConnectionIdFrame(new_connection_id),
                 .retire_connection_id => |retire_connection_id| try self.receiveRetireConnectionIdFrame(retire_connection_id),
                 .new_token => |new_token| try self.receiveNewTokenFrame(new_token),
