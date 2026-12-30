@@ -62803,6 +62803,139 @@ test "STREAM opens lower-numbered peer streams of the same type" {
     try std.testing.expectEqualStrings("uni", read_buf[0..uni_len]);
 }
 
+fn receiveHistoryChunk(conn: *Connection, offset: u64, bytes: []const u8, fin: bool) !void {
+    var packet_buf: [640]u8 = undefined;
+    var out = buffer.fixedWriter(&packet_buf);
+    try frame.encodeFrame(out.writer(), .{ .stream = .{
+        .stream_id = 2,
+        .offset = offset,
+        .data = bytes,
+        .fin = fin,
+    } });
+    try conn.processDatagramOrClose(0, out.getWritten());
+}
+
+test "receive history releases drained data while returning stream and connection credit" {
+    var conn = try Connection.init(std.testing.allocator, .server, .{
+        .initial_max_data = 512,
+        .initial_max_stream_data = 512,
+    });
+    defer conn.deinit();
+    try conn.validatePeerAddress();
+    const chunk: [512]u8 = @splat('a');
+    var read: [512]u8 = undefined;
+    for (0..32) |i| {
+        const offset = i * chunk.len;
+        try receiveHistoryChunk(&conn, offset, &chunk, false);
+        try std.testing.expectEqual(chunk.len, (try conn.recvOnStream(2, &read)).?);
+        try std.testing.expectEqualSlices(u8, &chunk, &read);
+        const end = offset + chunk.len;
+        const state = conn.findRecvStream(2).?;
+        try std.testing.expectEqual(end + chunk.len, conn.recv_max_data);
+        try std.testing.expectEqual(end + chunk.len, state.max_data);
+        try std.testing.expectEqual(end, conn.recv_data_bytes);
+        try std.testing.expectEqual(end, state.read_offset);
+        try std.testing.expectEqual(0, state.data.capacity);
+        try std.testing.expectEqual(0, (try conn.streamState(2)).?.receive_buffered.?);
+    }
+}
+
+test "receive history trims delivered overlaps and validates the unread suffix" {
+    var conn = try Connection.init(std.testing.allocator, .server, .{});
+    defer conn.deinit();
+    try receiveHistoryChunk(&conn, 0, "abcdef", false);
+    var read: [8]u8 = undefined;
+    try std.testing.expectEqual(4, (try conn.recvOnStream(2, read[0..4])).?);
+    try receiveHistoryChunk(&conn, 1, "XXXefgh", false);
+    try std.testing.expectEqual(8, conn.recv_data_bytes);
+    try std.testing.expectEqual(4, (try conn.streamState(2)).?.receive_buffered.?);
+    try std.testing.expectError(error.InvalidPacket, receiveHistoryChunk(&conn, 3, "XZ", false));
+    try std.testing.expectEqual(ConnectionState.closing, conn.connectionState());
+}
+
+test "receive history preserves gaps, FIN and final size after consumption" {
+    var conn = try Connection.init(std.testing.allocator, .server, .{});
+    defer conn.deinit();
+    try receiveHistoryChunk(&conn, 0, "abc", false);
+    var read: [8]u8 = undefined;
+    try std.testing.expectEqual(3, (try conn.recvOnStream(2, &read)).?);
+    try receiveHistoryChunk(&conn, 6, "ghi", true);
+    try std.testing.expectEqual(3, (try conn.streamState(2)).?.receive_buffered.?);
+    try std.testing.expect(!try conn.recvStreamFinished(2));
+    try receiveHistoryChunk(&conn, 1, "XXdefg", false);
+    try std.testing.expectEqual(6, (try conn.recvOnStream(2, &read)).?);
+    try std.testing.expectEqualStrings("defghi", read[0..6]);
+    try std.testing.expect(try conn.recvStreamFinished(2));
+    const limit = conn.recv_max_data;
+    try receiveHistoryChunk(&conn, 0, "XXXXXXXXX", true);
+    try std.testing.expectEqual(limit, conn.recv_max_data);
+    try std.testing.expectEqual(9, conn.recv_data_bytes);
+    try std.testing.expectEqual(9, (try conn.streamState(2)).?.receive_read_offset.?);
+    try std.testing.expectError(error.InvalidPacket, receiveHistoryChunk(&conn, 8, "", true));
+    try std.testing.expectEqual(transport_error.codeValue(.final_size_error), conn.pendingCloseErrorCode().?);
+}
+
+test "receive history bounds repeated partial reads and preserves reset accounting" {
+    var conn = try Connection.init(std.testing.allocator, .server, .{ .enable_reset_partial_delivery = true });
+    defer conn.deinit();
+    try receiveHistoryChunk(&conn, 0, "a", false);
+    var read: [64]u8 = undefined;
+    for (0..32) |i| {
+        const chunk: [64]u8 = @splat(@intCast(i));
+        try receiveHistoryChunk(&conn, 1 + i * chunk.len, &chunk, false);
+        try std.testing.expectEqual(64, (try conn.recvOnStream(2, &read)).?);
+        try std.testing.expectEqual(@as(u8, if (i == 0) 'a' else @intCast(i - 1)), read[0]);
+        try std.testing.expectEqual(1, (try conn.streamState(2)).?.receive_buffered.?);
+        try std.testing.expect(conn.findRecvStream(2).?.data.items.len <= 65);
+    }
+    var packet_buf: [32]u8 = undefined;
+    var out = buffer.fixedWriter(&packet_buf);
+    try frame.encodeFrame(out.writer(), .{ .reset_stream = .{ .stream_id = 2, .application_error_code = 42, .final_size = 2055 } });
+    try conn.processDatagramOrClose(1, out.getWritten());
+    try std.testing.expectEqual(2055, conn.recv_data_bytes);
+    try std.testing.expectEqual(1, (try conn.recvOnStream(2, &read)).?);
+    try std.testing.expectEqual(31, read[0]);
+    try std.testing.expectError(error.StreamClosed, conn.recvOnStream(2, &read));
+    try std.testing.expectEqual(0, conn.findRecvStream(2).?.data.capacity);
+}
+
+test "receive history preserves unread bytes when returning credit fails" {
+    var conn = try Connection.init(std.testing.allocator, .server, .{});
+    defer conn.deinit();
+    try receiveHistoryChunk(&conn, 0, "payload", true);
+    const connection_limit = conn.recv_max_data;
+    const stream_limit = conn.findRecvStream(2).?.max_data;
+    var read: [7]u8 = undefined;
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        conn.allocator = failing.allocator();
+        defer conn.allocator = std.testing.allocator;
+        try std.testing.expectError(error.OutOfMemory, conn.recvOnStream(2, &read));
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expectEqual(connection_limit, conn.recv_max_data);
+    try std.testing.expectEqual(stream_limit, conn.findRecvStream(2).?.max_data);
+    try std.testing.expectEqual(0, conn.findRecvStream(2).?.read_offset);
+    try std.testing.expectEqual(7, (try conn.streamState(2)).?.receive_buffered.?);
+    try std.testing.expectEqual(7, (try conn.recvOnStream(2, &read)).?);
+    try std.testing.expectEqualStrings("payload", &read);
+    try std.testing.expect(try conn.recvStreamFinished(2));
+    try std.testing.expectEqual(0, conn.findRecvStream(2).?.data.capacity);
+}
+
+test "receive history checks unread and pending bytes after a short read" {
+    var conn = try Connection.init(std.testing.allocator, .server, .{});
+    defer conn.deinit();
+    try receiveHistoryChunk(&conn, 0, "abcde", false);
+    var buf: [1]u8 = undefined;
+    try std.testing.expectEqual(1, (try conn.recvOnStream(2, &buf)).?);
+    try receiveHistoryChunk(&conn, 0, "Xbcdef", false);
+    try receiveHistoryChunk(&conn, 8, "ij", true);
+    try std.testing.expectEqual(7, (try conn.streamState(2)).?.receive_buffered.?);
+    try std.testing.expectError(error.InvalidPacket, receiveHistoryChunk(&conn, 0, "XbcdefghX", false));
+    try std.testing.expectEqual(transport_error.codeValue(.protocol_violation), conn.pendingCloseErrorCode().?);
+}
+
 test "processDatagram discards duplicate STREAM data without growing flow control" {
     var conn = try Connection.init(std.testing.allocator, .server, .{});
     defer conn.deinit();
