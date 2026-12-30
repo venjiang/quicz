@@ -61857,6 +61857,58 @@ test "recvOnStream uses configured target receive windows" {
     try std.testing.expect(saw_max_stream_data);
 }
 
+test "recvOnStream delivers FIN and returns byte credit at the stream count ceiling" {
+    for ([_]TestMaxStreamsKind{ .bidi, .uni }) |kind| {
+        var sender = try Connection.init(std.testing.allocator, .client, .{});
+        defer sender.deinit();
+        var receiver = try Connection.init(std.testing.allocator, .server, .{
+            .initial_max_streams_bidi = max_stream_count - 1,
+            .initial_max_streams_uni = max_stream_count - 1,
+        });
+        defer receiver.deinit();
+        try receiver.validatePeerAddress();
+
+        // Keep the last legal MAX_STREAMS pending while the next stream finishes.
+        const first = if (kind == .bidi) try sender.openStream() else try sender.openUniStream();
+        const second = if (kind == .bidi) try sender.openStream() else try sender.openUniStream();
+        var datagram: [128]u8 = undefined;
+        try sender.sendOnStream(first, "", true);
+        try receiver.processDatagram(0, (try sender.pollTx(0, &datagram)).?);
+        try sender.sendOnStream(second, "ok", true);
+        try receiver.processDatagram(1, (try sender.pollTx(1, &datagram)).?);
+
+        var buf: [2]u8 = undefined;
+        try std.testing.expectEqual(@as(?usize, null), try receiver.recvOnStream(first, &buf));
+        const credit = receiver.recv_max_data;
+        try std.testing.expectEqual(@as(?usize, 2), try receiver.recvOnStream(second, &buf));
+        try std.testing.expectEqualStrings("ok", &buf);
+        try std.testing.expectEqual(credit + 2, receiver.recv_max_data);
+        try std.testing.expect(try receiver.recvStreamFinished(second));
+        try std.testing.expectEqual(@as(?usize, null), try receiver.recvOnStream(second, &buf));
+        try std.testing.expectEqual(max_stream_count, if (kind == .bidi) receiver.recv_max_streams_bidi else receiver.recv_max_streams_uni);
+        try pollAndProcessUntilMaxStreams(&receiver, &sender, kind, max_stream_count);
+    }
+}
+
+test "recvOnStream observes RESET_STREAM at the stream count ceiling without granting more streams" {
+    var client = try Connection.init(std.testing.allocator, .client, .{
+        .initial_max_streams_bidi = max_stream_count,
+        .initial_max_streams_uni = max_stream_count,
+    });
+    defer client.deinit();
+
+    for ([_]u64{ 1, 3 }) |sid| {
+        var datagram: [64]u8 = undefined;
+        var out = buffer.fixedWriter(&datagram);
+        try frame.encodeFrame(out.writer(), .{ .reset_stream = .{ .stream_id = sid, .application_error_code = 7, .final_size = 0 } });
+        try client.processDatagram(@intCast(sid), out.getWritten());
+        for (0..2) |_| try std.testing.expectError(error.StreamClosed, client.recvOnStream(sid, &.{}));
+        try std.testing.expect(client.findRecvStream(sid).?.reset_read_observed);
+        try std.testing.expect(client.findRecvStream(sid).?.stream_count_credit_released);
+        try std.testing.expectEqual(0, client.pending_max_frames.items.len);
+    }
+}
+
 test "recvOnStream queues MAX_STREAMS_BIDI when peer bidirectional stream finishes" {
     var client = try Connection.init(std.testing.allocator, .client, .{
         .initial_max_data = 16,

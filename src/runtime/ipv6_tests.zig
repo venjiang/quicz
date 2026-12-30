@@ -471,3 +471,76 @@ test "legacy runtime fields callbacks and configuration retain their IPv4 shapes
     try std.testing.expect(!@hasField(Client.Config, "server_scope_id"));
     try std.testing.expect(!@hasField(Server.Config, "bind_scope_id"));
 }
+
+test "runtime stream limits reach IPv4 and IPv6 transport parameters and allow echo" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fixture = try Fixture.init(io, @embedFile("../quic/testdata/quicz-echo-ca.pem"));
+    defer fixture.deinit();
+
+    inline for (.{ runtime_server.Server, IPv6Server }, .{ runtime_client.Client, IPv6Client }) |Server, Client| {
+        var server = try Server.initWithStreamLimits(std.testing.allocator, io, .{
+            .port = 0,
+            .alpn = &alpn,
+            .cert_der = fixture.cert_der[0..fixture.cert_len],
+            .private_key = &private_key,
+            .max_connections = 1,
+        }, .{ .initial_max_streams_bidi = 7, .initial_max_streams_uni = 0 });
+        defer server.deinit();
+        try server.serve(&EchoForServer(Server).run);
+        var config = Client.Config{
+            .server_port = server.localPort(),
+            .alpn = &alpn,
+            .ca_bundle = &fixture.trust,
+        };
+        if (Client == IPv6Client) config.bind_addr = .loopback(0);
+        var client = try Client.initWithStreamLimits(std.testing.allocator, io, config, .{
+            .initial_max_streams_bidi = 0,
+            .initial_max_streams_uni = 257,
+        });
+        defer client.deinit();
+        const conn = &client.client.transport.connection;
+        const local = conn.localTransportParameters();
+        try std.testing.expectEqual(0, local.initial_max_streams_bidi);
+        try std.testing.expectEqual(257, local.initial_max_streams_uni);
+        try client.connectWithTimeout(2_000);
+        try std.testing.expectEqual(7, conn.peer_max_streams_bidi);
+        try std.testing.expectEqual(0, conn.peer_max_streams_uni);
+        try exchangeWithDeadline(&client, try client.openStream(), "stream limits");
+        client.close();
+    }
+}
+
+test "runtime stream limits validate H3 and QUIC before taking ownership of a socket" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const address = std.Io.net.IpAddress{ .ip4 = .loopback(0) };
+    const socket = try address.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    errdefer socket.close(io);
+    const protocols = &[_][]const u8{ "hq-interop", "h3" };
+    const client_config = runtime_client.Client.Config{ .server_port = 4433, .alpn = protocols };
+    const server_config = runtime_server.Server.Config{
+        .port = 0,
+        .alpn = protocols,
+        .cert_der = &.{},
+        .private_key = &.{},
+        .max_connections = 1,
+    };
+    const maximum = @import("../quic/protocol_limits.zig").max_stream_count;
+    for ([_]quicz.runtime.StreamLimits{
+        .{ .initial_max_streams_uni = 0 },
+        .{ .initial_max_streams_uni = 1 },
+        .{ .initial_max_streams_uni = 2 },
+        .{ .initial_max_streams_uni = maximum + 1 },
+        .{ .initial_max_streams_bidi = maximum + 1 },
+    }) |limits| {
+        try std.testing.expectError(error.InvalidStream, runtime_client.Client.initWithSocketAndStreamLimits(allocator, io, socket, client_config, limits));
+        try std.testing.expectError(error.InvalidStream, runtime_server.Server.initWithSocketAndStreamLimits(allocator, io, socket, server_config, limits));
+    }
+    var client = try runtime_client.Client.initWithSocketAndStreamLimits(allocator, io, socket, client_config, .{
+        .initial_max_streams_bidi = maximum,
+        .initial_max_streams_uni = 3,
+    });
+    defer client.deinit();
+}

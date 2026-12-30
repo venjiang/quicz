@@ -8,6 +8,7 @@
 //! semaphores instead of polling.
 
 const std = @import("std");
+const StreamIdCursor = @import("stream_id_cursor.zig");
 const builtin = @import("builtin");
 const quicz = @import("../lib.zig");
 
@@ -134,15 +135,8 @@ const QueuedDatagram = struct {
     pooled: bool = false,
 };
 
-/// Per-stream receive buffer (single connection, client-opened streams).
-const StreamRecvState = struct {
-    id: u64,
-    queue: std.ArrayList(u8) = .empty,
-    /// First unread byte; avoids shifting the queue on every read.
-    read_offset: usize = 0,
-    /// Peer FIN received and all stream bytes delivered to the queue.
-    eof: bool = false,
-};
+const StreamRecvState = @import("stream_recv_state.zig");
+const StreamLimits = @import("stream_limits.zig");
 
 /// One caller send, parked in the request slot until the drive task runs it.
 /// The caller blocks until done, so `data` may stay a borrowed slice.
@@ -332,6 +326,7 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
         /// When HTTP/3 is layered on this client, the drive task also polls
         /// server-initiated unidirectional streams (control / QPACK). Off by
         /// default so the plain echo path keeps polling only streams it opened.
+        h3_requested: bool = false,
         h3_mode: bool = false,
         /// Total UDP datagrams received by the recv task since init. Zero after a
         /// failed handshake means nothing ever arrived on the UDP path.
@@ -344,13 +339,18 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
         pub const Config = if (Path == endpoint.Udp4Tuple) IPv4Config else IPv6Config;
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !Self {
+            return initWithStreamLimits(allocator, io, config, .{});
+        }
+
+        /// Set the initial stream counts advertised to the peer.
+        pub fn initWithStreamLimits(allocator: std.mem.Allocator, io: std.Io, config: Config, limits: StreamLimits) !Self {
             var client_address: std.Io.net.IpAddress = if (Path == endpoint.Udp4Tuple)
                 .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } }
             else
                 .{ .ip6 = config.bind_addr orelse return error.ExplicitIPv6LocalAddressRequired };
             const socket = try client_address.bind(io, .{ .mode = .dgram, .protocol = .udp });
             errdefer socket.close(io);
-            return initWithSocket(allocator, io, socket, config);
+            return initWithSocketAndStreamLimits(allocator, io, socket, config, limits);
         }
 
         /// Create a client from an already-bound UDP socket of this address family. On success the
@@ -362,9 +362,21 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             socket: std.Io.net.Socket,
             config: Config,
         ) !Self {
+            return initWithSocketAndStreamLimits(allocator, io, socket, config, .{});
+        }
+
+        /// The caller keeps ownership of the bound socket on failure.
+        pub fn initWithSocketAndStreamLimits(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            socket: std.Io.net.Socket,
+            config: Config,
+            limits: StreamLimits,
+        ) !Self {
             const local_address = Family.fromIp(socket.address) orelse return error.UnsupportedClientSocketFamily;
             if (Path == endpoint.Udp6Tuple and std.mem.allEqual(u8, &local_address.octets, 0))
                 return error.ExplicitIPv6LocalAddressRequired;
+            try limits.validate(config.alpn);
             // Windows uses the default socket buffers.
             if (builtin.os.tag != .windows) enlargeSocketReceiveBuffer(socket.handle);
             const remote_address = if (Path == endpoint.Udp4Tuple)
@@ -398,8 +410,8 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
                 .{
                     .initial_max_data = 10_485_760,
                     .initial_max_stream_data = 10_485_760,
-                    .initial_max_streams_bidi = 128,
-                    .initial_max_streams_uni = 128,
+                    .initial_max_streams_bidi = limits.initial_max_streams_bidi,
+                    .initial_max_streams_uni = limits.initial_max_streams_uni,
                     .max_datagram_size = datagram_limit,
                     .chosen_version = config.version,
                     .available_versions = available_versions,
@@ -512,6 +524,7 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
         /// drive task. Checked after the park snapshot to close the window
         /// between request processing and the snapshot (see drive()).
         fn hasPendingWork(self: *Self) bool {
+            if (@atomicLoad(bool, &self.h3_requested, .acquire)) return true;
             if (@atomicLoad(bool, &self.close_requested, .acquire)) return true;
             if (@atomicLoad(bool, &self.connect_requested, .acquire) and !self.handshake_started) return true;
             while (!self.send_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -672,7 +685,8 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
         /// streams are polled so their control / QPACK bytes reach the stream
         /// queues. Call before sending HTTP/3 requests.
         pub fn enableH3(self: *Self) void {
-            self.h3_mode = true;
+            @atomicStore(bool, &self.h3_requested, true, .release);
+            self.notifyDrive(self.io);
         }
 
         fn openStreamInternal(self: *Self, uni: bool) !u64 {
@@ -718,30 +732,13 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             while (true) {
                 if (@atomicLoad(bool, &self.stopping, .acquire)) return error.Canceled;
                 while (!self.state_mutex.tryLock()) std.atomic.spinLoopHint();
-                var found: ?*StreamRecvState = null;
                 for (self.recv_streams.items) |*s| {
-                    if (s.id == stream_id) {
-                        found = s;
-                        break;
-                    }
-                }
-                if (found) |s| {
-                    const available = s.queue.items[s.read_offset..];
-                    if (available.len > 0) {
-                        const n = @min(buf.len, available.len);
-                        @memcpy(buf[0..n], available[0..n]);
-                        s.read_offset += n;
-                        if (s.read_offset == s.queue.items.len) {
-                            s.queue.clearRetainingCapacity();
-                            s.read_offset = 0;
-                        }
+                    if (s.id != stream_id) continue;
+                    if (s.read(buf)) |n| {
                         self.state_mutex.unlock();
                         return n;
                     }
-                    if (s.eof) {
-                        self.state_mutex.unlock();
-                        return 0;
-                    }
+                    break;
                 }
                 // No data and no EOF: a closing/closed connection will never
                 // deliver more on this stream.
@@ -762,19 +759,7 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             var result: ?usize = null;
             for (self.recv_streams.items) |*s| {
                 if (s.id != stream_id) continue;
-                const available = s.queue.items[s.read_offset..];
-                if (available.len > 0) {
-                    const n = @min(buf.len, available.len);
-                    @memcpy(buf[0..n], available[0..n]);
-                    s.read_offset += n;
-                    if (s.read_offset == s.queue.items.len) {
-                        s.queue.clearRetainingCapacity();
-                        s.read_offset = 0;
-                    }
-                    result = n;
-                } else if (s.eof) {
-                    result = 0;
-                }
+                result = s.read(buf);
                 break;
             }
             self.state_mutex.unlock();
@@ -784,15 +769,15 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
         /// Snapshot the stream ids currently receiving data into `out`; returns
         /// the count written (HTTP/3 control / QPACK / response streams).
         pub fn streamIds(self: *Self, out: []u64) usize {
-            var count: usize = 0;
+            var cursor: StreamIdCursor = .{};
+            return (self.streamIdsPage(&cursor, out) orelse return 0).len;
+        }
+
+        /// Copy the next page of IDs into caller storage. Poll after unlocking.
+        pub fn streamIdsPage(self: *Self, cursor: *StreamIdCursor, out: []u64) ?[]const u64 {
             while (!self.state_mutex.tryLock()) std.atomic.spinLoopHint();
-            for (self.recv_streams.items) |*s| {
-                if (count >= out.len) break;
-                out[count] = s.id;
-                count += 1;
-            }
-            self.state_mutex.unlock();
-            return count;
+            defer self.state_mutex.unlock();
+            return cursor.next(self.recv_streams.items, out);
         }
 
         /// Park until any stream has new data / EOF, a new stream arrives, or the
@@ -804,7 +789,7 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
                 while (!self.state_mutex.tryLock()) std.atomic.spinLoopHint();
                 var has_activity = false;
                 for (self.recv_streams.items) |*s| {
-                    if (s.queue.items.len > s.read_offset or s.eof) {
+                    if (s.ready()) {
                         has_activity = true;
                         break;
                     }
@@ -896,6 +881,8 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
                 self.processCloseRequest();
                 self.processSendRequest();
                 self.processSendOnStreamRequest();
+                // SETTINGS may have arrived before the caller enabled HTTP/3.
+                if (@atomicLoad(bool, &self.h3_requested, .acquire)) self.deliverStreamData();
                 self.processOpenStreamRequest();
                 self.processKeyUpdateRequest();
                 self.serviceKeepalive();
@@ -1266,7 +1253,7 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
 
         /// Push received bytes of every open stream into its queue and surface
         /// EOF once the peer FIN is fully consumed. Server-initiated
-        /// unidirectional streams (odd ids, HTTP/3 control / QPACK) are polled in
+        /// unidirectional streams (HTTP/3 control / QPACK) are polled in
         /// addition to the streams this client opened, so their ordered bytes land
         /// in the same per-stream queues as response data.
         fn deliverStreamData(self: *Self) void {
@@ -1276,12 +1263,16 @@ pub fn ClientForTupleWithDatagramLimit(comptime Path: type, comptime datagram_li
             for (self.open_streams.items) |sid| {
                 self.deliverStreamBytes(sid, &buf, &pushed);
             }
+            if (@atomicLoad(bool, &self.h3_requested, .acquire)) {
+                self.h3_mode = true;
+                @atomicStore(bool, &self.h3_requested, false, .release);
+            }
             if (self.h3_mode) {
-                // HTTP/3 servers only open unidirectional streams toward the
-                // client: ids 1, 3, 5, ... (server bidi is not used by H3).
-                var server_sid: u64 = 1;
-                while (server_sid < 1024) : (server_sid += 2) {
-                    self.deliverStreamBytes(server_sid, &buf, &pushed);
+                // MAX_STREAMS replenishes credit. A peer stream ID can grow
+                // throughout the connection, even with a small initial limit.
+                for (self.client.transport.connection.recv_streams.items) |*stream| {
+                    if (stream.stream_id & 3 != 3 or stream.data_read_observed or stream.reset_read_observed) continue;
+                    self.deliverStreamBytes(stream.stream_id, &buf, &pushed);
                 }
             }
             self.state_mutex.unlock();
@@ -1465,3 +1456,49 @@ const IPv6Config = struct {
     /// Zero disables keepalive.
     keepalive_interval_ms: u32 = 0,
 };
+
+test "H3 client delivers peer streams beyond ID 1023 after granting more credit" {
+    const allocator = std.testing.allocator;
+    var app = try Client.init(allocator, std.testing.io, .{ .server_port = 4433, .alpn = &.{"h3"} });
+    defer app.deinit();
+    app.enableH3();
+    var h3 = quicz.runtime.h3_client.H3Client.init(allocator, &app, 4096, 8);
+    defer h3.deinit();
+    const conn = &app.client.transport.connection;
+    try conn.validatePeerAddress();
+    try conn.confirmHandshake();
+    try std.testing.expectEqual(128, conn.recv_max_streams_bidi);
+    try std.testing.expectEqual(128, conn.recv_max_streams_uni);
+    var buf: [80]u8 = undefined;
+    const buffer = @import("../quic/buffer.zig");
+    // Leave the first three IDs for control and QPACK. Complete enough
+    // extension streams to grant the peer its 257th unidirectional stream.
+    for (3..132) |i| {
+        var w = buffer.fixedWriter(&buf);
+        try quicz.frame.encodeFrame(w.writer(), .{ .stream = .{ .stream_id = i * 4 + 3, .offset = 0, .data = "\x21", .fin = true } });
+        try conn.processDatagram(@intCast(i), w.getWritten());
+        app.deliverStreamData();
+        try h3.drain();
+    }
+    try std.testing.expectEqual(257, conn.recv_max_streams_uni);
+    for ([_]u64{ 1023, 1027 }) |sid| {
+        var w = buffer.fixedWriter(&buf);
+        try quicz.frame.encodeFrame(w.writer(), .{ .stream = .{ .stream_id = sid, .offset = 0, .data = "\x21abc", .fin = false } });
+        try conn.processDatagram(@intCast(sid), w.getWritten());
+        const credit = conn.recv_max_data;
+        app.deliverStreamData();
+        try h3.drain();
+        try std.testing.expectEqual(credit + 4, conn.recv_max_data);
+        try std.testing.expect(h3.uni_types.contains(sid));
+        try std.testing.expect(!h3.uni_buffers.contains(sid));
+
+        var fin = buffer.fixedWriter(&buf);
+        try quicz.frame.encodeFrame(fin.writer(), .{ .stream = .{ .stream_id = sid, .offset = 4, .data = "", .fin = true } });
+        try conn.processDatagram(@intCast(sid + 1), fin.getWritten());
+        app.deliverStreamData();
+        try h3.drain();
+        try std.testing.expect(!h3.uni_types.contains(sid));
+        try std.testing.expectEqual(credit + 4, conn.recv_max_data);
+    }
+    try std.testing.expectEqual(259, conn.recv_max_streams_uni);
+}

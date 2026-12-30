@@ -8896,18 +8896,23 @@ pub const Connection = struct {
         if (stream_state.stream_count_credit_released) return;
         if (isLocalStreamInitiator(self.side, stream_state.stream_id)) return;
 
-        if (isBidirectionalStream(stream_state.stream_id)) {
-            const next_limit = std.math.add(u64, self.recv_max_streams_bidi, 1) catch return error.InvalidStream;
-            const max_frame = PendingMaxFrame{ .streams_bidi = .{ .maximum_streams = next_limit } };
+        const bidi = isBidirectionalStream(stream_state.stream_id);
+        const limit = if (bidi) &self.recv_max_streams_bidi else &self.recv_max_streams_uni;
+        // RFC 9000 section 19.11 caps the cumulative count at 2^60. A
+        // stream can still finish after the last legal grant is queued.
+        if (limit.* < max_stream_count) {
+            const next_limit = limit.* + 1;
+            const max_frame: PendingMaxFrame = if (bidi)
+                .{ .streams_bidi = .{ .maximum_streams = next_limit } }
+            else
+                .{ .streams_uni = .{ .maximum_streams = next_limit } };
             if (try maxFrameWireLen(max_frame) > self.maxTxDatagramSize()) return error.BufferTooSmall;
-            try self.queueMaxStreamsBidiFrame(next_limit);
-            self.recv_max_streams_bidi = next_limit;
-        } else {
-            const next_limit = std.math.add(u64, self.recv_max_streams_uni, 1) catch return error.InvalidStream;
-            const max_frame = PendingMaxFrame{ .streams_uni = .{ .maximum_streams = next_limit } };
-            if (try maxFrameWireLen(max_frame) > self.maxTxDatagramSize()) return error.BufferTooSmall;
-            try self.queueMaxStreamsUniFrame(next_limit);
-            self.recv_max_streams_uni = next_limit;
+            if (bidi) {
+                try self.queueMaxStreamsBidiFrame(next_limit);
+            } else {
+                try self.queueMaxStreamsUniFrame(next_limit);
+            }
+            limit.* = next_limit;
         }
         stream_state.stream_count_credit_released = true;
     }
