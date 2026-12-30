@@ -624,8 +624,8 @@ const ConnState = struct {
             const sid = stream.stream_id;
             if (sid & 1 != 0 or stream.data_read_observed or stream.reset_read_observed) continue;
             const reset = stream.reset_error_code != null;
-            const available = stream.data.items.len - stream.read_offset;
-            const finished = !reset and stream.final_size == stream.data.items.len;
+            const available = stream.unread().len;
+            const finished = !reset and stream.final_size == stream.contiguousEnd();
             if (finished or (available != 0 and (!reset or conn.config.enable_reset_partial_delivery))) {
                 try self.queueReceivedStream(allocator, sid, available, finished);
                 pushed.* = true;
