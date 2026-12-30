@@ -87,6 +87,23 @@ Per-connection `ServerConnection.acceptStream()` returns a `Stream` with
 `receive(buf)` / `send(data, fin)`. See `examples/io_echo.zig` and
 `examples/multi_conn_test.zig`.
 
+Both runtime clients and servers accept `quicz.runtime.StreamLimits` for IPv4 and IPv6.
+Use `initWithStreamLimits(allocator, io, config, limits)` to set the initial number of streams the peer can open.
+For a bound socket, use `initWithSocketAndStreamLimits(allocator, io, socket, config, limits)`.
+The caller retains the socket if initialization fails.
+
+```zig
+const limits = quicz.runtime.StreamLimits{
+    .initial_max_streams_bidi = 256,
+    .initial_max_streams_uni = 16,
+};
+```
+
+Each limit defaults to 128 and accepts values from 0 through 2^60.
+If the ALPN list includes `h3`, set the unidirectional limit to at least 3 for control and QPACK.
+Initialization returns `error.InvalidStream` for an invalid limit.
+QUIC grants more stream credit as streams close.
+
 ### Low-level API (direct connection control)
 
 For applications that need fine-grained control over packet processing,

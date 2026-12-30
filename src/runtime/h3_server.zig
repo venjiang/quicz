@@ -9,6 +9,8 @@
 //! event-driven shape of quic-zig's `poll()` and zttp's `pumpAll()`.
 
 const std = @import("std");
+const StreamIdCursor = @import("stream_id_cursor.zig");
+const uni = @import("h3_uni.zig");
 const runtime_server = @import("server.zig");
 const h3_server = @import("../h3/server.zig");
 const h3_frame = @import("../h3/frame.zig");
@@ -28,11 +30,8 @@ pub const H3Server = struct {
     adapter: H3State.H3ServerConnection = undefined,
     h3: H3State = undefined,
     h3_started: bool = false,
-    /// Peer unidirectional stream type, once the first byte arrived.
-    uni_types: std.AutoHashMap(u64, u8),
-    /// Buffered bytes per peer unidirectional stream (frames and QPACK
-    /// instructions may span datagrams).
-    uni_buffers: std.AutoHashMap(u64, std.ArrayList(u8)),
+    uni_types: uni.Types,
+    uni_buffers: uni.Buffers,
     /// Buffered bytes per bidi request stream until a complete HEADERS frame.
     request_buffers: std.AutoHashMap(u64, std.ArrayList(u8)),
     /// Bidi streams already served or abandoned; later bytes are ignored.
@@ -56,8 +55,8 @@ pub const H3Server = struct {
             .handler = handler,
             .qpack_max_table_capacity = qpack_max_table_capacity,
             .qpack_blocked_streams = qpack_blocked_streams,
-            .uni_types = std.AutoHashMap(u64, u8).init(allocator),
-            .uni_buffers = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
+            .uni_types = uni.Types.init(allocator),
+            .uni_buffers = uni.Buffers.init(allocator),
             .request_buffers = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
             .served = std.AutoHashMap(u64, void).init(allocator),
         };
@@ -98,14 +97,7 @@ pub const H3Server = struct {
         // at zero until the peer SETTINGS raise it (RFC 9204 §3.2.3).
         try self.h3.enableQpackDynamic(@intCast(self.qpack_max_table_capacity));
         while (true) {
-            var activity = false;
-            // Drain the per-stream accept queue so registrations do not grow
-            // unbounded; reading is driven by connStreamIds below.
-            while (try self.server.tryAcceptStreamId(self.conn_id)) |_| {}
-            const n = self.server.connStreamIds(self.conn_id, &self.stream_ids);
-            for (self.stream_ids[0..n]) |sid| {
-                activity = (try self.pollStream(sid)) or activity;
-            }
+            const activity = try self.drainPeerStreams();
             // Drain any pending chunked response bodies (recovering chunks that
             // were flow-control-blocked earlier) before parking.
             try self.h3.pumpResponses();
@@ -113,6 +105,17 @@ pub const H3Server = struct {
                 self.server.waitStreamActivity(self.conn_id) catch return;
             }
         }
+    }
+
+    fn drainPeerStreams(self: *H3Server) !bool {
+        var activity = false;
+        // Clear registrations before taking the receive snapshot.
+        while (try self.server.tryAcceptStreamId(self.conn_id)) |_| {}
+        var cursor = StreamIdCursor{ .ready_only = true };
+        while (self.server.connStreamIdsPage(self.conn_id, &cursor, &self.stream_ids)) |ids| {
+            for (ids) |sid| activity = (try self.pollStream(sid)) or activity;
+        }
+        return activity;
     }
 
     fn pollStream(self: *H3Server, sid: u64) !bool {
@@ -135,20 +138,12 @@ pub const H3Server = struct {
     }
 
     fn feedUni(self: *H3Server, sid: u64, data: []const u8) !void {
-        if (data.len == 0) return;
-        const gop = try self.uni_buffers.getOrPut(sid);
-        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u8).empty;
-        try gop.value_ptr.appendSlice(self.allocator, data);
-        if (!self.uni_types.contains(sid)) {
-            const utype = gop.value_ptr.items[0];
-            try self.uni_types.put(sid, utype);
-            _ = gop.value_ptr.orderedRemove(0);
-        }
-        switch (self.uni_types.get(sid).?) {
-            0x00 => try self.processControl(sid),
-            0x02 => try self.processEncoderStream(sid),
-            0x03 => try self.processDecoderStream(sid),
-            else => {}, // push (0x01) and unknown types are discarded
+        const kind = try uni.feed(&self.uni_types, &self.uni_buffers, sid, data) orelse return;
+        switch (kind) {
+            .control => try self.processControl(sid),
+            .qpack_encoder => try self.processEncoderStream(sid),
+            .qpack_decoder => try self.processDecoderStream(sid),
+            else => unreachable,
         }
     }
 
@@ -244,7 +239,7 @@ pub const H3Server = struct {
     /// Peer FIN: the request body is complete, so feed an empty datum with
     /// `fin` to run the handler and start the response.
     fn finishStream(self: *H3Server, sid: u64) !void {
-        if ((sid & 2) != 0) return; // peer uni streams stay open in H3
+        if ((sid & 2) != 0) return uni.finish(&self.uni_types, &self.uni_buffers, sid);
         if (self.served.contains(sid)) return;
         _ = try self.h3.feedRequestData(sid, &.{}, true);
         try self.served.put(sid, {});
@@ -273,3 +268,78 @@ const Adapter = struct {
         return self.server.tryReceiveStreamData(self.conn_id, stream_id, buf);
     }
 };
+
+test "H3 server discards unknown stream payloads across reads and releases state on FIN" {
+    var server: Server = undefined;
+    const handler = struct {
+        fn handle(_: @import("../h3/request.zig").DecodedRequest) @import("../h3/request.zig").Response {
+            unreachable;
+        }
+    }.handle;
+    var driver = H3Server.init(std.testing.allocator, &server, 1, handler, 4096, 8);
+    defer driver.deinit();
+
+    try driver.feedUni(2, "\x21ignore");
+    const chunk: [512]u8 = @splat(0);
+    for (0..16) |_| try driver.feedUni(2, &chunk);
+    try std.testing.expect(!driver.uni_buffers.contains(2));
+    try std.testing.expect(driver.uni_types.contains(2));
+    try driver.finishStream(2);
+    try std.testing.expect(!driver.uni_types.contains(2));
+    try std.testing.expect(!driver.uni_buffers.contains(2));
+}
+
+test "H3 server drains stream records across snapshot boundaries" {
+    const allocator = std.testing.allocator;
+    var server = try Server.init(allocator, std.testing.io, .{
+        .port = 0,
+        .alpn = &.{},
+        .cert_der = &.{},
+        .private_key = &.{},
+        .max_connections = 1,
+    });
+    defer server.deinit();
+    var transport = try @import("../quic/connection.zig").Connection.init(allocator, .server, .{});
+    defer transport.deinit();
+    const state = try allocator.create(@TypeOf(server.conns.get(1).?.*));
+    state.* = .{ .handle = 1, .conn = &transport, .peer = .{ .ip4 = .loopback(0) } };
+    server.conns.put(1, state) catch |err| {
+        allocator.destroy(state);
+        return err;
+    };
+    const handler = struct {
+        fn handle(_: @import("../h3/request.zig").DecodedRequest) @import("../h3/request.zig").Response {
+            unreachable;
+        }
+    }.handle;
+    var driver = H3Server.init(allocator, &server, 1, handler, 4096, 8);
+    defer driver.deinit();
+
+    // Leave earlier records in place as the connection receives more streams.
+    for ([_]usize{ 127, 128, 256 }, 0..) |index, sequence| {
+        while (state.recv_streams.items.len < index) {
+            try state.recv_streams.append(allocator, .{ .id = state.recv_streams.items.len * 4 });
+        }
+        const sid = sequence * 4 + 2;
+        try state.recv_streams.append(allocator, .{ .id = sid });
+        try state.pending_streams.append(allocator, sid);
+        const stream = &state.recv_streams.items[index];
+        for ([_][]const u8{ "\x40", "\x21abc", "defg" }) |part| {
+            try stream.queue.appendSlice(allocator, part);
+            _ = try driver.drainPeerStreams();
+            try std.testing.expectEqual(0, stream.queue.items.len);
+        }
+        try std.testing.expect(driver.uni_types.contains(sid));
+        try std.testing.expect(!driver.uni_buffers.contains(sid));
+        stream.eof = true;
+        _ = try driver.drainPeerStreams();
+        try std.testing.expect(!driver.uni_types.contains(sid));
+        try std.testing.expect(!(try driver.drainPeerStreams()));
+        var buf: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(?usize, 0), try server.tryReceiveStreamData(1, sid, &buf));
+        try std.testing.expect(!(try driver.drainPeerStreams()));
+    }
+    // A previously read FIN must not hide connection closure from the waiter.
+    @atomicStore(bool, &state.closing_or_closed, true, .release);
+    try std.testing.expectError(error.ConnectionClosed, server.waitStreamActivity(1));
+}
