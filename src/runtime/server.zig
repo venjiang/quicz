@@ -8,6 +8,7 @@
 //! Handlers block on std.Io.Semaphore wakeups.
 
 const std = @import("std");
+const StreamIdCursor = @import("stream_id_cursor.zig");
 const builtin = @import("builtin");
 const quicz = @import("../lib.zig");
 const h3_proto = @import("../h3/server.zig");
@@ -531,15 +532,8 @@ const QueuedDatagram = struct {
     pooled: bool = false,
 };
 
-/// Per-stream receive buffer within a connection.
-const StreamRecvState = struct {
-    id: u64,
-    queue: std.ArrayList(u8) = .empty,
-    /// First unread byte; avoids shifting the queue on every read.
-    read_offset: usize = 0,
-    /// Peer FIN received and all stream bytes delivered to the queue.
-    eof: bool = false,
-};
+const StreamRecvState = @import("stream_recv_state.zig");
+const StreamLimits = @import("stream_limits.zig");
 
 /// Per-stream send buffer within a connection.
 const StreamSendState = struct {
@@ -624,8 +618,8 @@ const ConnState = struct {
             const sid = stream.stream_id;
             if (sid & 1 != 0 or stream.data_read_observed or stream.reset_read_observed) continue;
             const reset = stream.reset_error_code != null;
-            const available = stream.data.items.len - stream.read_offset;
-            const finished = !reset and stream.final_size == stream.data.items.len;
+            const available = stream.unread().len;
+            const finished = !reset and stream.final_size == stream.contiguousEnd();
             if (finished or (available != 0 and (!reset or conn.config.enable_reset_partial_delivery))) {
                 try self.queueReceivedStream(allocator, sid, available, finished);
                 pushed.* = true;
@@ -1722,6 +1716,7 @@ pub fn ServerForTuple(comptime Path: type) type {
         private_key_algorithm: quicz.tls13.PrivateKeyAlgorithm,
         prefer_chacha20: bool = false,
         max_idle_timeout_ms: u64 = 30_000,
+        stream_limits: StreamLimits = .{},
         punch_responder: ?quicz.connectivity.punch_responder.PunchResponder = null,
         /// Optional externally-owned dynamic responders for attempts sharing this
         /// UDP socket. The caller must keep the registry alive until deinit.
@@ -1771,6 +1766,11 @@ pub fn ServerForTuple(comptime Path: type) type {
         pub const Config = if (Path == endpoint.Udp4Tuple) IPv4Config else IPv6Config;
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !ServerSelf {
+            return initWithStreamLimits(allocator, io, config, .{});
+        }
+
+        /// Set the initial stream counts advertised to the peer.
+        pub fn initWithStreamLimits(allocator: std.mem.Allocator, io: std.Io, config: Config, limits: StreamLimits) !ServerSelf {
             var address: std.Io.net.IpAddress = if (Path == endpoint.Udp4Tuple)
                 .{ .ip4 = .{ .bytes = config.bind_addr orelse .{ 127, 0, 0, 1 }, .port = config.port } }
             else
@@ -1781,7 +1781,7 @@ pub fn ServerForTuple(comptime Path: type) type {
                 } };
             const socket = try address.bind(io, .{ .mode = .dgram, .protocol = .udp });
             errdefer socket.close(io);
-            return initWithSocket(allocator, io, socket, config);
+            return initWithSocketAndStreamLimits(allocator, io, socket, config, limits);
         }
 
         /// Create a server from an already-bound UDP socket of this address family. On success the
@@ -1794,9 +1794,21 @@ pub fn ServerForTuple(comptime Path: type) type {
             socket: std.Io.net.Socket,
             config: Config,
         ) !ServerSelf {
+            return initWithSocketAndStreamLimits(allocator, io, socket, config, .{});
+        }
+
+        /// The caller keeps ownership of the bound socket on failure.
+        pub fn initWithSocketAndStreamLimits(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            socket: std.Io.net.Socket,
+            config: Config,
+            limits: StreamLimits,
+        ) !ServerSelf {
             const bound_address = Family.fromIp(socket.address) orelse return error.UnsupportedServerSocketFamily;
             if (Path == endpoint.Udp6Tuple and std.mem.allEqual(u8, &bound_address.octets, 0))
                 return error.ExplicitIPv6LocalAddressRequired;
+            try limits.validate(config.alpn);
             // Windows uses the default socket buffers.
             if (builtin.os.tag != .windows) enlargeSocketReceiveBuffer(socket.handle);
             const route_capacity = std.math.mul(
@@ -1820,6 +1832,7 @@ pub fn ServerForTuple(comptime Path: type) type {
                 .private_key_algorithm = config.private_key_algorithm,
                 .prefer_chacha20 = config.prefer_chacha20,
                 .max_idle_timeout_ms = config.max_idle_timeout_ms,
+                .stream_limits = limits,
                 .punch_responder = config.punch_responder,
                 .punch_responder_registry = config.punch_responder_registry,
                 .shared_punch_coordinator = config.shared_punch_coordinator,
@@ -2390,8 +2403,8 @@ pub fn ServerForTuple(comptime Path: type) type {
                         .transport = Tls13ServerTransport.init(allocator, .{
                             .initial_max_data = 10_485_760,
                             .initial_max_stream_data = 10_485_760,
-                            .initial_max_streams_bidi = 128,
-                            .initial_max_streams_uni = 128,
+                            .initial_max_streams_bidi = self.stream_limits.initial_max_streams_bidi,
+                            .initial_max_streams_uni = self.stream_limits.initial_max_streams_uni,
                             .max_datagram_size = datagram_mtu,
                             .disable_active_migration = Path == endpoint.Udp6Tuple,
                             .max_idle_timeout_ms = self.max_idle_timeout_ms,
@@ -2766,23 +2779,10 @@ pub fn ServerForTuple(comptime Path: type) type {
                 while (!cs.mutex.tryLock()) std.atomic.spinLoopHint();
                 for (cs.recv_streams.items) |*s| {
                     if (s.id != sid) continue;
-                    const available = s.queue.items[s.read_offset..];
-                    if (available.len > 0) {
-                        const n = @min(buf.len, available.len);
-                        @memcpy(buf[0..n], available[0..n]);
-                        s.read_offset += n;
-                        if (s.read_offset == s.queue.items.len) {
-                            s.queue.clearRetainingCapacity();
-                            s.read_offset = 0;
-                        }
+                    if (s.read(buf)) |n| {
                         cs.mutex.unlock();
                         self.mutex.unlock();
                         return n;
-                    }
-                    if (s.eof) {
-                        cs.mutex.unlock();
-                        self.mutex.unlock();
-                        return 0;
                     }
                     break;
                 }
@@ -2842,19 +2842,7 @@ pub fn ServerForTuple(comptime Path: type) type {
             var result: ?usize = null;
             for (cs.recv_streams.items) |*s| {
                 if (s.id != sid) continue;
-                const available = s.queue.items[s.read_offset..];
-                if (available.len > 0) {
-                    const n = @min(buf.len, available.len);
-                    @memcpy(buf[0..n], available[0..n]);
-                    s.read_offset += n;
-                    if (s.read_offset == s.queue.items.len) {
-                        s.queue.clearRetainingCapacity();
-                        s.read_offset = 0;
-                    }
-                    result = n;
-                } else if (s.eof) {
-                    result = 0;
-                }
+                result = s.read(buf);
                 break;
             }
             cs.mutex.unlock();
@@ -2866,21 +2854,18 @@ pub fn ServerForTuple(comptime Path: type) type {
         /// `out`; returns the count written. Used by drivers that need to poll
         /// every active stream (HTTP/3 control / QPACK / request streams).
         pub fn connStreamIds(self: *ServerSelf, conn_id: u64, out: []u64) usize {
-            var count: usize = 0;
+            var cursor: StreamIdCursor = .{};
+            return (self.connStreamIdsPage(conn_id, &cursor, out) orelse return 0).len;
+        }
+
+        /// Copy the next page of IDs into caller storage. Poll after unlocking.
+        pub fn connStreamIdsPage(self: *ServerSelf, conn_id: u64, cursor: *StreamIdCursor, out: []u64) ?[]const u64 {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-            const cs = self.conns.get(conn_id) orelse {
-                self.mutex.unlock();
-                return 0;
-            };
+            defer self.mutex.unlock();
+            const cs = self.conns.get(conn_id) orelse return null;
             while (!cs.mutex.tryLock()) std.atomic.spinLoopHint();
-            for (cs.recv_streams.items) |*s| {
-                if (count >= out.len) break;
-                out[count] = s.id;
-                count += 1;
-            }
-            cs.mutex.unlock();
-            self.mutex.unlock();
-            return count;
+            defer cs.mutex.unlock();
+            return cursor.next(cs.recv_streams.items, out);
         }
 
         /// Park until any stream on a connection has new data / EOF, a new stream
@@ -2897,7 +2882,7 @@ pub fn ServerForTuple(comptime Path: type) type {
                 while (!cs.mutex.tryLock()) std.atomic.spinLoopHint();
                 var has_activity = false;
                 for (cs.recv_streams.items) |*s| {
-                    if (s.queue.items.len > s.read_offset or s.eof) {
+                    if (s.ready()) {
                         has_activity = true;
                         break;
                     }

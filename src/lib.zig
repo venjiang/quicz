@@ -9,6 +9,7 @@ pub const protection = @import("quic/protection.zig");
 pub const address_validation_token = @import("quic/address_validation_token.zig");
 pub const endpoint = @import("quic/endpoint.zig");
 pub const runtime = struct {
+    pub const StreamLimits = @import("runtime/stream_limits.zig");
     pub const server = @import("runtime/server.zig");
     pub const client = @import("runtime/client.zig");
     pub const h3_server = @import("runtime/h3_server.zig");
@@ -83,6 +84,8 @@ comptime {
     _ = qpack;
     _ = h3_connection;
     _ = h3_request;
+    _ = runtime.h3_server;
+    _ = runtime.h3_client;
     _ = h3_server;
     _ = h3_client;
     _ = webtransport;

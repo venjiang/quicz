@@ -6,6 +6,8 @@
 //! (control / QPACK encoder / QPACK decoder) so blocked header blocks get the
 //! insertions they need without blocking on one stream.
 const std = @import("std");
+const StreamIdCursor = @import("stream_id_cursor.zig");
+const uni = @import("h3_uni.zig");
 const runtime_client = @import("client.zig");
 const h3_client = @import("../h3/client.zig");
 const h3_frame = @import("../h3/frame.zig");
@@ -24,10 +26,8 @@ pub const H3Client = struct {
     adapter: H3State.H3ClientConnection = undefined,
     h3: H3State = undefined,
     h3_started: bool = false,
-    /// Peer (server) unidirectional stream type, once the first byte arrived.
-    uni_types: std.AutoHashMap(u64, u8),
-    /// Buffered bytes per peer unidirectional stream (may span datagrams).
-    uni_buffers: std.AutoHashMap(u64, std.ArrayList(u8)),
+    uni_types: uni.Types,
+    uni_buffers: uni.Buffers,
     /// Buffered bytes per response stream until a complete HEADERS frame.
     response_buffers: std.AutoHashMap(u64, std.ArrayList(u8)),
     /// Response streams already decoded (their buffer is kept as backing).
@@ -47,8 +47,8 @@ pub const H3Client = struct {
             .client = client,
             .qpack_max_table_capacity = qpack_max_table_capacity,
             .qpack_blocked_streams = qpack_blocked_streams,
-            .uni_types = std.AutoHashMap(u64, u8).init(allocator),
-            .uni_buffers = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
+            .uni_types = uni.Types.init(allocator),
+            .uni_buffers = uni.Buffers.init(allocator),
             .response_buffers = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
             .served = std.AutoHashMap(u64, void).init(allocator),
         };
@@ -115,11 +115,11 @@ pub const H3Client = struct {
             while (true) {
                 const r = try self.client.tryReceiveStreamData(stream_id, &self.buf);
                 if (r == null) break;
-                got = true;
                 if (r.? == 0) {
                     eof = true;
                     break;
                 }
+                got = true;
                 const gop = try self.response_buffers.getOrPut(stream_id);
                 if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u8).empty;
                 try gop.value_ptr.appendSlice(self.allocator, self.buf[0..r.?]);
@@ -161,11 +161,13 @@ pub const H3Client = struct {
 
     fn drainPeerUniStreams(self: *H3Client) !bool {
         var did = false;
-        const n = self.client.streamIds(&self.stream_ids);
-        for (self.stream_ids[0..n]) |sid| {
-            // Server-initiated unidirectional streams have type bits 0b11.
-            if ((sid & 3) != 3) continue;
-            did = (try self.pollUni(sid)) or did;
+        var cursor = StreamIdCursor{ .ready_only = true };
+        while (self.client.streamIdsPage(&cursor, &self.stream_ids)) |ids| {
+            for (ids) |sid| {
+                // Only server-initiated unidirectional streams.
+                if ((sid & 3) != 3) continue;
+                did = (try self.pollUni(sid)) or did;
+            }
         }
         return did;
     }
@@ -176,20 +178,16 @@ pub const H3Client = struct {
             const r = try self.client.tryReceiveStreamData(sid, &self.buf);
             if (r == null) break;
             did = true;
-            if (r.? == 0) break;
-            const gop = try self.uni_buffers.getOrPut(sid);
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u8).empty;
-            try gop.value_ptr.appendSlice(self.allocator, self.buf[0..r.?]);
-            if (!self.uni_types.contains(sid)) {
-                const utype = gop.value_ptr.items[0];
-                try self.uni_types.put(sid, utype);
-                _ = gop.value_ptr.orderedRemove(0);
+            if (r.? == 0) {
+                uni.finish(&self.uni_types, &self.uni_buffers, sid);
+                break;
             }
-            switch (self.uni_types.get(sid).?) {
-                0x00 => try self.processControl(sid),
-                0x02 => try self.processEncoderStream(sid),
-                0x03 => try self.processDecoderStream(sid),
-                else => {}, // push (0x01) and unknown types are discarded
+            const kind = try uni.feed(&self.uni_types, &self.uni_buffers, sid, self.buf[0..r.?]) orelse continue;
+            switch (kind) {
+                .control => try self.processControl(sid),
+                .qpack_encoder => try self.processEncoderStream(sid),
+                .qpack_decoder => try self.processDecoderStream(sid),
+                else => unreachable,
             }
         }
         return did;
@@ -266,3 +264,55 @@ const Adapter = struct {
         return self.client.tryReceiveStreamData(stream_id, buf);
     }
 };
+
+test "H3 client discards split unknown stream types and later payload without buffering" {
+    const allocator = std.testing.allocator;
+    var client = try Client.init(allocator, std.testing.io, .{ .server_port = 4433, .alpn = &.{"h3"} });
+    defer client.deinit();
+    var driver = H3Client.init(allocator, &client, 4096, 8);
+    defer driver.deinit();
+    try client.recv_streams.append(allocator, .{ .id = 3 });
+    const stream = &client.recv_streams.items[0];
+    for ([_][]const u8{ "\x40", "\x21payload", "\x00\x02\x03" }) |part| {
+        try stream.queue.appendSlice(allocator, part);
+        try std.testing.expect(try driver.pollUni(3));
+    }
+    try std.testing.expect(!driver.uni_buffers.contains(3));
+    try std.testing.expect(driver.uni_types.contains(3));
+    stream.eof = true;
+    _ = try driver.pollUni(3);
+    try std.testing.expect(!driver.uni_types.contains(3));
+}
+
+test "H3 client drains stream records across snapshot boundaries" {
+    const allocator = std.testing.allocator;
+    var client = try Client.init(allocator, std.testing.io, .{ .server_port = 4433, .alpn = &.{"h3"} });
+    defer client.deinit();
+    var driver = H3Client.init(allocator, &client, 4096, 8);
+    defer driver.deinit();
+    for ([_]usize{ 127, 128, 256 }, 0..) |index, sequence| {
+        while (client.recv_streams.items.len < index) {
+            try client.recv_streams.append(allocator, .{ .id = client.recv_streams.items.len * 4 });
+        }
+        const sid = sequence * 4 + 3;
+        try client.recv_streams.append(allocator, .{ .id = sid });
+        const stream = &client.recv_streams.items[index];
+        for ([_][]const u8{ "\x40", "\x21abc", "defg" }) |part| {
+            try stream.queue.appendSlice(allocator, part);
+            _ = try driver.drainPeerUniStreams();
+            try std.testing.expectEqual(0, stream.queue.items.len);
+        }
+        try std.testing.expect(driver.uni_types.contains(sid));
+        try std.testing.expect(!driver.uni_buffers.contains(sid));
+        stream.eof = true;
+        _ = try driver.drainPeerUniStreams();
+        try std.testing.expect(!driver.uni_types.contains(sid));
+        try std.testing.expect(!(try driver.drainPeerUniStreams()));
+        var buf: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(?usize, 0), try client.tryReceiveStreamData(sid, &buf));
+        try std.testing.expect(!(try driver.drainPeerUniStreams()));
+    }
+    // A previously read FIN must not hide connection closure from the waiter.
+    @atomicStore(bool, &client.conn_closing_or_closed, true, .release);
+    try std.testing.expectError(error.ConnectionClosed, client.waitStreamActivity());
+}

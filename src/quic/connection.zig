@@ -588,13 +588,54 @@ const RecvStreamState = struct {
     max_data: u64,
     data: std.ArrayList(u8) = .empty,
     pending: std.ArrayList(PendingRecvStreamFrame) = .empty,
-    read_offset: usize = 0,
+    // Absolute delivery offset, independent of the current allocation.
+    read_offset: u64 = 0,
+    data_start: usize = 0,
     final_size: ?u64 = null,
     reset_error_code: ?u64 = null,
     data_read_observed: bool = false,
     reset_read_observed: bool = false,
     stop_sending_sent: bool = false,
     stream_count_credit_released: bool = false,
+
+    pub fn unread(self: *const RecvStreamState) []const u8 {
+        return self.data.items[self.data_start..];
+    }
+
+    pub fn contiguousEnd(self: *const RecvStreamState) u64 {
+        return self.read_offset + self.unread().len;
+    }
+
+    // Compare only bytes still owned by the receiver (RFC 9000 section 2.2).
+    fn conflictsWithUnread(self: *const RecvStreamState, offset: u64, data: []const u8, end_offset: u64) bool {
+        const start = @max(self.read_offset, offset);
+        const end = @min(self.contiguousEnd(), end_offset);
+        if (start >= end) return false;
+        const stored: usize = @intCast(start - self.read_offset);
+        const incoming: usize = @intCast(start - offset);
+        const len: usize = @intCast(end - start);
+        return !std.mem.eql(u8, self.unread()[stored..][0..len], data[incoming..][0..len]);
+    }
+
+    fn consume(self: *RecvStreamState, allocator: std.mem.Allocator, n: usize) void {
+        if (n == 0) return;
+        self.read_offset += n;
+        self.data_start += n;
+        const remaining = self.unread();
+        if (remaining.len == 0) {
+            self.data.clearAndFree(allocator);
+            self.data_start = 0;
+        } else if (self.data_start >= remaining.len) {
+            // Move the suffix only after consuming at least as many bytes.
+            std.mem.copyForwards(u8, self.data.items[0..remaining.len], remaining);
+            self.data_start = 0;
+            if (remaining.len <= self.data.capacity / 4) {
+                self.data.shrinkAndFree(allocator, remaining.len);
+            } else {
+                self.data.shrinkRetainingCapacity(remaining.len);
+            }
+        }
+    }
 
     fn deinit(self: *RecvStreamState, allocator: std.mem.Allocator) void {
         for (self.pending.items) |pending| {
@@ -609,7 +650,7 @@ const RecvStreamSnapshot = struct {
     max_data: u64,
     data_len: usize,
     pending_count: usize,
-    read_offset: usize,
+    read_offset: u64,
     final_size: ?u64,
     reset_error_code: ?u64,
     data_read_observed: bool,
@@ -619,16 +660,12 @@ const RecvStreamSnapshot = struct {
 };
 
 fn receiveBufferedByteCountForSnapshot(stream_state: *const RecvStreamState) u64 {
-    var received = std.math.cast(u64, stream_state.data.items.len) orelse return std.math.maxInt(u64);
+    var received: u64 = stream_state.unread().len;
     for (stream_state.pending.items) |pending| {
         const pending_len = std.math.cast(u64, pending.data.len) orelse return std.math.maxInt(u64);
         received = saturatingAddU64(received, pending_len);
     }
     return received;
-}
-
-fn receiveReadOffsetForSnapshot(stream_state: *const RecvStreamState) u64 {
-    return std.math.cast(u64, stream_state.read_offset) orelse std.math.maxInt(u64);
 }
 
 fn publicReceiveStreamState(stream_state: *const RecvStreamState) StreamReceiveState {
@@ -638,16 +675,14 @@ fn publicReceiveStreamState(stream_state: *const RecvStreamState) StreamReceiveS
     if (stream_state.data_read_observed) return .data_read;
 
     const final_size = stream_state.final_size orelse return .receiving;
-    const final_size_usize = std.math.cast(usize, final_size) orelse return .size_known;
-    if (stream_state.data.items.len >= final_size_usize) return .data_received;
+    if (stream_state.contiguousEnd() >= final_size) return .data_received;
     return .size_known;
 }
 
 fn markReceiveDataReadIfComplete(stream_state: *RecvStreamState) void {
     if (stream_state.reset_error_code != null) return;
     const final_size = stream_state.final_size orelse return;
-    const final_size_usize = std.math.cast(usize, final_size) orelse return;
-    if (stream_state.data.items.len >= final_size_usize and stream_state.read_offset >= final_size_usize) {
+    if (stream_state.read_offset >= final_size) {
         stream_state.data_read_observed = true;
     }
 }
@@ -1161,7 +1196,7 @@ pub const Connection = struct {
             .send_offset = if (send_state) |state| state.next_offset else null,
             .send_max_data = if (send_state) |state| state.max_data else null,
             .receive_buffered = if (recv_state) |state| receiveBufferedByteCountForSnapshot(state) else null,
-            .receive_read_offset = if (recv_state) |state| receiveReadOffsetForSnapshot(state) else null,
+            .receive_read_offset = if (recv_state) |state| state.read_offset else null,
             .receive_stop_sending_sent = if (recv_state) |state| state.stop_sending_sent else null,
             .receive_final_size = if (recv_state) |state| state.final_size else null,
             .receive_reset_error_code = if (recv_state) |state| state.reset_error_code else null,
@@ -7192,8 +7227,7 @@ pub const Connection = struct {
                 if (streamFrameHasConflictingOverlap(stream_state.*, stream_frame.offset, stream_frame.data) catch return null) {
                     return semanticCloseError(.protocol_violation, frame_type_value, "stream data");
                 }
-                const final_size_usize = std.math.cast(usize, final_size) orelse return null;
-                if (stream_state.data.items.len >= final_size_usize) return null;
+                if (stream_state.contiguousEnd() >= final_size) return null;
                 if (stream_state.reset_error_code != null) return null;
             } else if (stream_state.reset_error_code != null) {
                 return null;
@@ -7244,8 +7278,7 @@ pub const Connection = struct {
                 }
                 if (stream_state.reset_error_code != null) return null;
 
-                const final_size_usize = std.math.cast(usize, final_size) orelse return null;
-                if (stream_state.data.items.len >= final_size_usize) return null;
+                if (stream_state.contiguousEnd() >= final_size) return null;
 
                 const received_size = receivedStreamByteCount(stream_state.*) catch return null;
                 if (reset.final_size < received_size) {
@@ -8567,7 +8600,8 @@ pub const Connection = struct {
         return progress;
     }
 
-    /// Read queued data for a stream. Returns null when no data is available,
+    /// Read queued stream data and discard delivered prefixes. Retransmissions
+    /// of those prefixes do not consume credit. Returns null when no data is available,
     /// or `StreamClosed` when the peer reset the receive side.
     pub fn recvOnStream(
         self: *Connection,
@@ -8581,35 +8615,25 @@ pub const Connection = struct {
         }
 
         const stream_state = self.findRecvStream(stream_id) orelse return null;
-        if (stream_state.reset_error_code != null) {
-            // Partial delivery: if enabled and buffered data remains, deliver it first.
-            if (self.config.enable_reset_partial_delivery and
-                stream_state.read_offset < stream_state.data.items.len)
-            {
-                const available = stream_state.data.items[stream_state.read_offset..];
-                const n = @min(buf.len, available.len);
-                try self.queueReceiveFlowControlCredit(stream_state, n);
-                @memcpy(buf[0..n], available[0..n]);
-                stream_state.read_offset += n;
-                return n;
-            }
+        const available = stream_state.unread();
+        if (stream_state.reset_error_code != null and
+            (!self.config.enable_reset_partial_delivery or available.len == 0))
+        {
             try self.queueClosedReceiveStreamCountCredit(stream_state);
             stream_state.reset_read_observed = true;
             return error.StreamClosed;
         }
-        if (stream_state.read_offset >= stream_state.data.items.len) {
-            try self.queueReceiveFlowControlCredit(stream_state, 0);
-            markReceiveDataReadIfComplete(stream_state);
-            return null;
-        }
 
-        const available = stream_state.data.items[stream_state.read_offset..];
         const n = @min(buf.len, available.len);
+        // Reserve credit frames before committing the read. A failed allocation
+        // must leave the unread bytes and absolute offset intact for a retry.
         try self.queueReceiveFlowControlCredit(stream_state, n);
-        @memcpy(buf[0..n], available[0..n]);
-        stream_state.read_offset += n;
+        if (available.len != 0) {
+            @memcpy(buf[0..n], available[0..n]);
+            stream_state.consume(self.allocator, n);
+        }
         markReceiveDataReadIfComplete(stream_state);
-        return n;
+        return if (available.len == 0) null else n;
     }
 
     /// Queue an unreliable DATAGRAM frame for sending (RFC 9221).
@@ -8684,9 +8708,7 @@ pub const Connection = struct {
             if (stream.stream_id != stream_id) continue;
             if (stream.reset_error_code != null) return false;
             const final_size = stream.final_size orelse return false;
-            const final_size_usize = std.math.cast(usize, final_size) orelse return false;
-            if (stream.data.items.len < final_size_usize) return false;
-            return stream.read_offset >= final_size_usize;
+            return stream.read_offset >= final_size;
         }
         return false;
     }
@@ -8863,10 +8885,7 @@ pub const Connection = struct {
         if (stream_state.stream_count_credit_released) return;
         if (stream_state.reset_error_code != null) return;
         const final_size = stream_state.final_size orelse return;
-        const final_size_usize = std.math.cast(usize, final_size) orelse return error.Internal;
-        if (stream_state.data.items.len < final_size_usize) return;
-        const new_read_offset = std.math.add(usize, stream_state.read_offset, consumed_len) catch return error.Internal;
-        if (new_read_offset < final_size_usize) return;
+        if (stream_state.read_offset + consumed_len < final_size) return;
         try self.queueClosedReceiveStreamCountCredit(stream_state);
     }
 
@@ -8877,18 +8896,23 @@ pub const Connection = struct {
         if (stream_state.stream_count_credit_released) return;
         if (isLocalStreamInitiator(self.side, stream_state.stream_id)) return;
 
-        if (isBidirectionalStream(stream_state.stream_id)) {
-            const next_limit = std.math.add(u64, self.recv_max_streams_bidi, 1) catch return error.InvalidStream;
-            const max_frame = PendingMaxFrame{ .streams_bidi = .{ .maximum_streams = next_limit } };
+        const bidi = isBidirectionalStream(stream_state.stream_id);
+        const limit = if (bidi) &self.recv_max_streams_bidi else &self.recv_max_streams_uni;
+        // RFC 9000 section 19.11 caps the cumulative count at 2^60. A
+        // stream can still finish after the last legal grant is queued.
+        if (limit.* < max_stream_count) {
+            const next_limit = limit.* + 1;
+            const max_frame: PendingMaxFrame = if (bidi)
+                .{ .streams_bidi = .{ .maximum_streams = next_limit } }
+            else
+                .{ .streams_uni = .{ .maximum_streams = next_limit } };
             if (try maxFrameWireLen(max_frame) > self.maxTxDatagramSize()) return error.BufferTooSmall;
-            try self.queueMaxStreamsBidiFrame(next_limit);
-            self.recv_max_streams_bidi = next_limit;
-        } else {
-            const next_limit = std.math.add(u64, self.recv_max_streams_uni, 1) catch return error.InvalidStream;
-            const max_frame = PendingMaxFrame{ .streams_uni = .{ .maximum_streams = next_limit } };
-            if (try maxFrameWireLen(max_frame) > self.maxTxDatagramSize()) return error.BufferTooSmall;
-            try self.queueMaxStreamsUniFrame(next_limit);
-            self.recv_max_streams_uni = next_limit;
+            if (bidi) {
+                try self.queueMaxStreamsBidiFrame(next_limit);
+            } else {
+                try self.queueMaxStreamsUniFrame(next_limit);
+            }
+            limit.* = next_limit;
         }
         stream_state.stream_count_credit_released = true;
     }
@@ -9103,8 +9127,7 @@ pub const Connection = struct {
         const stream_state = self.findRecvStream(stop_sending.stream_id) orelse return true;
         if (stream_state.reset_error_code != null) return true;
         const final_size = stream_state.final_size orelse return false;
-        const final_size_usize = std.math.cast(usize, final_size) orelse return false;
-        return stream_state.data.items.len >= final_size_usize;
+        return stream_state.contiguousEnd() >= final_size;
     }
 
     fn dropObsoleteStopSendingFrames(self: *Connection) void {
@@ -11419,8 +11442,7 @@ pub const Connection = struct {
         if (stream_state.stop_sending_sent) return;
         if (application_error_code > max_quic_varint) return error.InvalidPacket;
         if (stream_state.final_size) |final_size| {
-            const final_size_usize = std.math.cast(usize, final_size) orelse return error.Internal;
-            if (stream_state.data.items.len >= final_size_usize) return error.StreamClosed;
+            if (stream_state.contiguousEnd() >= final_size) return error.StreamClosed;
         }
 
         self.pending_stop_sending.append(self.allocator, .{
@@ -11444,7 +11466,7 @@ pub const Connection = struct {
     }
 
     fn receivedStreamByteCount(stream_state: RecvStreamState) Error!u64 {
-        var received = std.math.cast(u64, stream_state.data.items.len) orelse return error.Internal;
+        var received = stream_state.contiguousEnd();
         for (stream_state.pending.items) |pending| {
             received = std.math.add(u64, received, pending.data.len) catch return error.InvalidPacket;
         }
@@ -11452,7 +11474,7 @@ pub const Connection = struct {
     }
 
     fn highestReceivedStreamEndOffset(stream_state: RecvStreamState) Error!u64 {
-        var highest = std.math.cast(u64, stream_state.data.items.len) orelse return error.Internal;
+        var highest = stream_state.contiguousEnd();
         for (stream_state.pending.items) |pending| {
             const pending_end = streamEndOffset(pending.offset, pending.data.len) orelse return error.InvalidPacket;
             highest = @max(highest, pending_end);
@@ -11482,19 +11504,7 @@ pub const Connection = struct {
         // that remain unsupported or ambiguous still fall through to the
         // rollback-only STREAM receive path.
         const end_offset = streamEndOffset(offset, data.len) orelse return error.InvalidPacket;
-        const contiguous_len = std.math.cast(u64, stream_state.data.items.len) orelse return error.Internal;
-        const contiguous_overlap_start = offset;
-        const contiguous_overlap_end = @min(end_offset, contiguous_len);
-        if (contiguous_overlap_start < contiguous_overlap_end) {
-            const incoming_start = std.math.cast(usize, contiguous_overlap_start - offset) orelse return error.InvalidPacket;
-            const existing_start = std.math.cast(usize, contiguous_overlap_start) orelse return error.InvalidPacket;
-            const overlap_len = std.math.cast(usize, contiguous_overlap_end - contiguous_overlap_start) orelse return error.InvalidPacket;
-            if (!std.mem.eql(
-                u8,
-                stream_state.data.items[existing_start..][0..overlap_len],
-                data[incoming_start..][0..overlap_len],
-            )) return true;
-        }
+        if (stream_state.conflictsWithUnread(offset, data, end_offset)) return true;
 
         for (stream_state.pending.items) |pending| {
             const pending_end = streamEndOffset(pending.offset, pending.data.len) orelse return error.InvalidPacket;
@@ -11546,26 +11556,10 @@ pub const Connection = struct {
     ) Error!usize {
         if (data.len == 0) return 0;
 
-        const contiguous_len = std.math.cast(u64, stream_state.data.items.len) orelse return error.Internal;
         const end_offset = streamEndOffset(offset, data.len) orelse return error.InvalidPacket;
-        var cursor = offset;
+        if (stream_state.conflictsWithUnread(offset, data, end_offset)) return error.InvalidPacket;
+        var cursor = @max(offset, stream_state.contiguousEnd());
         var new_byte_count: usize = 0;
-
-        if (cursor < contiguous_len) {
-            const duplicate_len_u64 = @min(
-                contiguous_len - cursor,
-                end_offset - cursor,
-            );
-            const duplicate_len = std.math.cast(usize, duplicate_len_u64) orelse return error.InvalidPacket;
-            const duplicate_start = std.math.cast(usize, cursor) orelse return error.InvalidPacket;
-            const duplicate_end = std.math.add(usize, duplicate_start, duplicate_len) catch return error.InvalidPacket;
-            const incoming_start = std.math.cast(usize, cursor - offset) orelse return error.InvalidPacket;
-            if (!std.mem.eql(u8, stream_state.data.items[duplicate_start..duplicate_end], data[incoming_start..][0..duplicate_len])) {
-                return error.InvalidPacket;
-            }
-            cursor = streamEndOffset(cursor, duplicate_len) orelse return error.InvalidPacket;
-            if (cursor == end_offset) return 0;
-        }
 
         while (cursor < end_offset) {
             const overlap = try earliestPendingRecvOverlap(stream_state, cursor, end_offset) orelse {
@@ -11634,8 +11628,8 @@ pub const Connection = struct {
 
     fn drainPendingRecvStreams(self: *Connection) Error!void {
         for (self.recv_streams.items) |*stream_state| {
-            const start_len = stream_state.data.items.len;
-            var expected = std.math.cast(u64, start_len) orelse return error.Internal;
+            const start_offset = stream_state.contiguousEnd();
+            var expected = start_offset;
             var total_append_len: usize = 0;
             while (pendingRecvFrameIndexAt(stream_state.*, expected)) |pending_index| {
                 const pending = stream_state.pending.items[pending_index];
@@ -11646,7 +11640,7 @@ pub const Connection = struct {
             if (total_append_len == 0) continue;
             stream_state.data.ensureUnusedCapacity(self.allocator, total_append_len) catch return error.OutOfMemory;
 
-            expected = std.math.cast(u64, start_len) orelse return error.Internal;
+            expected = start_offset;
             while (pendingRecvFrameIndexAt(stream_state.*, expected)) |pending_index| {
                 const pending = stream_state.pending.items[pending_index];
                 stream_state.data.appendSliceAssumeCapacity(pending.data);
@@ -11672,8 +11666,7 @@ pub const Connection = struct {
             if (final_size != reset.final_size) return error.InvalidPacket;
             if (stream_state.reset_error_code != null) return;
 
-            const final_size_usize = std.math.cast(usize, final_size) orelse return error.Internal;
-            if (stream_state.data.items.len >= final_size_usize) return;
+            if (stream_state.contiguousEnd() >= final_size) return;
 
             const received_size = try receivedStreamByteCount(stream_state.*);
             if (reset.final_size < received_size) return error.InvalidPacket;
@@ -11908,8 +11901,7 @@ pub const Connection = struct {
                 if (end_offset > final_size) return error.InvalidPacket;
                 if (stream_frame.fin and end_offset != final_size) return error.InvalidPacket;
                 if (try streamFrameHasConflictingOverlap(stream_state.*, stream_frame.offset, stream_frame.data)) return error.InvalidPacket;
-                const final_size_usize = std.math.cast(usize, final_size) orelse return error.Internal;
-                if (stream_state.data.items.len >= final_size_usize) return;
+                if (stream_state.contiguousEnd() >= final_size) return;
                 if (stream_state.reset_error_code != null) return;
             } else if (stream_state.reset_error_code != null) {
                 return error.Internal;
@@ -11933,7 +11925,7 @@ pub const Connection = struct {
         if (next_recv_total > self.recv_max_data) return error.InvalidPacket;
 
         for (new_frame_segments.items) |new_frame_data| {
-            const contiguous_len = std.math.cast(u64, stream_state.data.items.len) orelse return error.Internal;
+            const contiguous_len = stream_state.contiguousEnd();
             if (new_frame_data.offset == contiguous_len) {
                 stream_state.data.appendSlice(self.allocator, new_frame_data.data) catch return error.OutOfMemory;
             } else {
