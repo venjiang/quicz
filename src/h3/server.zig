@@ -234,7 +234,10 @@ pub const H3Server = struct {
     /// resolve correctly (RFC 9204 §4.3).
     pub fn processPeerEncoderStream(self: *H3Server, data: []const u8) !void {
         if (self.dec_table) |*dt| {
-            _ = try qpack.decodeEncoderStreamInstructions(data, dt);
+            _ = qpack.decodeEncoderStreamInstructions(data, dt) catch |err| switch (err) {
+                error.InvalidStaticIndex => return error.QpackEncoderStreamInvalidStaticIndex,
+                else => return err,
+            };
             if (dt.max_capacity > self.local_qpack_max_table_capacity) {
                 return error.QpackCapacityExceedsSettings;
             }
@@ -815,6 +818,37 @@ test "H3Server sends SETTINGS on control stream" {
     try std.testing.expect(mock.sent_data.items.len > 2);
     try std.testing.expectEqual(@as(u8, 0x00), mock.sent_data.items[0]); // control stream type
     try std.testing.expectEqual(@as(u8, 0x04), mock.sent_data.items[1]); // SETTINGS frame type
+}
+
+test "H3Server turns an invalid encoder static index into a connection error" {
+    const MockCtx = struct {
+        fn openUni(_: *anyopaque) !u64 {
+            return 3;
+        }
+        fn send(_: *anyopaque, _: u64, _: []const u8, _: bool) !void {}
+        fn recv(_: *anyopaque, _: u64, _: []u8) !?usize {
+            return null;
+        }
+    };
+    var context: u8 = 0;
+    var conn = H3Server.H3ServerConnection{
+        .openUniStreamFn = MockCtx.openUni,
+        .sendOnStreamFn = MockCtx.send,
+        .recvOnStreamFn = MockCtx.recv,
+        .ctx = &context,
+    };
+    const handler = struct {
+        fn handle(_: h3_request.DecodedRequest) h3_request.Response {
+            return .{ .status = 200, .body = "OK" };
+        }
+    }.handle;
+    var server = try H3Server.init(&conn, handler, std.testing.allocator, 4096, 8);
+    defer server.deinit();
+    try server.enableQpackDynamic(4096);
+    try std.testing.expectError(
+        error.QpackEncoderStreamInvalidStaticIndex,
+        server.processPeerEncoderStream(&.{ 0xff, 0x24, 0x00 }),
+    );
 }
 
 test "H3Server handles request and sends response" {

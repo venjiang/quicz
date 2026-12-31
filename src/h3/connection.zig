@@ -27,6 +27,8 @@ pub const ErrorCode = enum(u64) {
     message_error = 0x010e,
     connect_error = 0x010f,
     version_fallback = 0x0110,
+    /// RFC 9204 §4.3, malformed instructions on the peer encoder stream.
+    qpack_encoder_stream_error = 0x0201,
     _,
 };
 

@@ -1191,10 +1191,10 @@ pub fn decodeEncoderStreamInstructions(
         const decoded = try decodeEncoderInstruction(data[pos..]);
         switch (decoded.instruction) {
             .insert_name_ref => |ins| {
-                const name = if (ins.is_static)
-                    static_table[@intCast(ins.name_index)].name
-                else
-                    (try dynamic_table.lookup(ins.name_index)).name;
+                const name = if (ins.is_static) blk: {
+                    if (ins.name_index >= static_table.len) return error.InvalidStaticIndex;
+                    break :blk static_table[@intCast(ins.name_index)].name;
+                } else (try dynamic_table.lookup(ins.name_index)).name;
                 try dynamic_table.insert(name, ins.value);
             },
             .insert_literal => |ins| try dynamic_table.insert(ins.name, ins.value),
@@ -2230,6 +2230,31 @@ test "decodeEncoderStreamInstructions: applies insert/duplicate/set_capacity" {
     const e0 = try dt.lookup(0);
     try std.testing.expectEqualStrings("x-a", e0.name);
     try std.testing.expectEqualStrings("1", e0.value);
+}
+
+test "decodeEncoderStreamInstructions: rejects an invalid static name index" {
+    var table = DynamicTable.init(std.testing.allocator);
+    defer table.deinit();
+    table.setCapacity(4096);
+
+    var valid: [64]u8 = undefined;
+    const valid_len = try encodeEncoderInstruction(&valid, .{ .insert_name_ref = .{
+        .is_static = true,
+        .name_index = 98,
+        .value = "",
+    } });
+    try std.testing.expectEqual(valid_len, try decodeEncoderStreamInstructions(valid[0..valid_len], &table));
+
+    var invalid: [64]u8 = undefined;
+    const invalid_len = try encodeEncoderInstruction(&invalid, .{ .insert_name_ref = .{
+        .is_static = true,
+        .name_index = 99,
+        .value = "",
+    } });
+    try std.testing.expectError(
+        error.InvalidStaticIndex,
+        decodeEncoderStreamInstructions(invalid[0..invalid_len], &table),
+    );
 }
 
 test "decodeString decodes Huffman-encoded literal (interop path)" {
