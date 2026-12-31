@@ -23,7 +23,7 @@ const TypeReader = struct {
         if (self.len < width) return null;
 
         var reader = buffer.fixedReader(self.prefix[0..width]);
-        self.kind = @enumFromInt((try packet.decodeVarInt(&reader)).value);
+        self.kind = @fromBackingInt(@intCast((try packet.decodeVarInt(&reader)).value));
         return self.kind;
     }
 };

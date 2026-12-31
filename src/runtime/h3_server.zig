@@ -80,7 +80,7 @@ pub const H3Server = struct {
     pub fn run(self: *H3Server) std.Io.Cancelable!void {
         self.runInternal() catch |e| {
             if (e == error.QpackEncoderStreamInvalidStaticIndex) {
-                self.server.closeConnection(self.conn_id, @intFromEnum(h3_connection.ErrorCode.qpack_encoder_stream_error));
+                self.server.closeConnection(self.conn_id, @backingInt(h3_connection.ErrorCode.qpack_encoder_stream_error));
                 return;
             }
             if (e != error.Canceled and e != error.ConnectionClosed and e != error.NoConnection) {

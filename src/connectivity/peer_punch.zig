@@ -27,8 +27,8 @@ pub fn runUntilValidated(io: std.Io, socket: std.Io.net.Socket, remote: Address,
         if (expired) attempt.state = .failed;
         attempt.diagnostics = socket_counts;
         for (pairs[0..count]) |pair| {
-            inline for (std.meta.fields(Diagnostics)) |field| {
-                @field(attempt.diagnostics, field.name) +|= @field(pair.punch.diagnostics, field.name);
+            inline for (@typeInfo(Diagnostics).@"struct".field_names) |name| {
+                @field(attempt.diagnostics, name) +|= @field(pair.punch.diagnostics, name);
             }
         }
     }
@@ -302,12 +302,12 @@ const DeadlineTestIo = struct {
         return self.base.vtable.randomSecure(self.base.userdata, output);
     }
 
-    fn send(userdata: ?*anyopaque, handle: std.Io.net.Socket.Handle, messages: []std.Io.net.OutgoingMessage, flags: std.Io.net.SendFlags) struct { ?std.Io.net.Socket.SendError, usize } {
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
         const self: *@This() = @ptrCast(@alignCast(userdata.?));
-        const result = self.base.vtable.netSend(self.base.userdata, handle, messages, flags);
-        if (!self.packet_queued and result[0] == null and result[1] > 0) {
+        const result = try self.base.operate(operation);
+        if (!self.packet_queued and result == .net_send and result.net_send[0] == null and result.net_send[1] > 0) {
             const probe = wire.encode(@splat(0x42), .{ .kind = .probe, .attempt_id = @splat(0x11), .nonce = @splat(0xb2) });
-            self.learned.send(self.base, &self.host.address, &probe) catch |err| return .{ err, result[1] };
+            self.learned.send(self.base, &self.host.address, &probe) catch |err| return .{ .net_send = .{ err, 0 } };
             self.packet_queued = true;
         }
         return result;
@@ -364,7 +364,7 @@ test "peer learning has an absolute deadline and propagates cancellation" {
             var vtable = std.Io.failing.vtable.*;
             vtable.now = DeadlineTestIo.now;
             vtable.randomSecure = DeadlineTestIo.randomSecure;
-            vtable.netSend = DeadlineTestIo.send;
+            vtable.operate = DeadlineTestIo.operate;
             vtable.batchAwaitConcurrent = DeadlineTestIo.receive;
             check.io = .{ .userdata = &clock, .vtable = &vtable };
             check.run();
