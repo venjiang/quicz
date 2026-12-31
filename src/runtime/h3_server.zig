@@ -13,6 +13,7 @@ const StreamIdCursor = @import("stream_id_cursor.zig");
 const uni = @import("h3_uni.zig");
 const runtime_server = @import("server.zig");
 const h3_server = @import("../h3/server.zig");
+const h3_connection = @import("../h3/connection.zig");
 const h3_frame = @import("../h3/frame.zig");
 const qpack = @import("../h3/qpack.zig");
 
@@ -78,6 +79,10 @@ pub const H3Server = struct {
     /// the runtime cancels the handler task.
     pub fn run(self: *H3Server) std.Io.Cancelable!void {
         self.runInternal() catch |e| {
+            if (e == error.QpackEncoderStreamInvalidStaticIndex) {
+                self.server.closeConnection(self.conn_id, @intFromEnum(h3_connection.ErrorCode.qpack_encoder_stream_error));
+                return;
+            }
             if (e != error.Canceled and e != error.ConnectionClosed and e != error.NoConnection) {
                 log.err("connection {d}: h3 serve: {}", .{ self.conn_id, e });
             }
