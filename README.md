@@ -198,6 +198,22 @@ zig build run-interop-client-standalone      # interop self-test
 zig fmt --check build.zig src examples       # format check
 ```
 
+Core library, QUIC, HTTP/3, and interop commands do not load the `translate_c`
+package. Use `-Dc-tools=true` to enable the mobile C ABI and OpenSSL translation
+targets. Each target must be selected explicitly.
+
+```bash
+zig build -Dc-tools=true build-mobile-ipv6-abi-loopback
+zig build -Dc-tools=true run-mobile-ipv6-abi-loopback
+zig build -Dc-tools=true run-tls-c-abi-adapter
+zig build -Dc-tools=true run-tls-openssl-probe
+zig build -Dc-tools=true run-tls-openssl-backend-adapter
+zig build -Dc-tools=true run-tls-openssl-pair-transcript
+```
+
+The C tool build uses the pinned `translate_c` 2.0.2 package and its `arocc`
+dependency.
+
 ## Interop Testing
 
 quicz passes a full bidirectional interop matrix (7/7) against four major

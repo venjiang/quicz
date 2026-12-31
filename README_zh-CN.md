@@ -143,6 +143,20 @@ zig build run-interop-client-standalone      # 互通自测
 zig fmt --check build.zig src examples       # 格式检查
 ```
 
+核心库、QUIC、HTTP/3 和互通命令不会加载 `translate_c`。使用
+`-Dc-tools=true` 启用 mobile C ABI 和 OpenSSL 工具目标。每个目标都需要单独选择。
+
+```sh
+zig build -Dc-tools=true build-mobile-ipv6-abi-loopback
+zig build -Dc-tools=true run-mobile-ipv6-abi-loopback
+zig build -Dc-tools=true run-tls-c-abi-adapter
+zig build -Dc-tools=true run-tls-openssl-probe
+zig build -Dc-tools=true run-tls-openssl-backend-adapter
+zig build -Dc-tools=true run-tls-openssl-pair-transcript
+```
+
+C 工具构建使用固定版本的 `translate_c 2.0.2` 及其 `arocc` 依赖。
+
 ## 添加依赖
 
 ```bash
