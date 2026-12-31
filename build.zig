@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const Translator = @import("translate_c").Translator;
 
 // Build script for the current Zig stable template.
 // - Builds the current example executables.
@@ -15,7 +14,7 @@ pub fn build(b: *std.Build) void {
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const translate_c = b.dependency("translate_c", .{});
+    const build_c_tools = b.option(bool, "c-tools", "Build mobile C ABI and OpenSSL translation tools") orelse false;
 
     // Shared quicz module (library logic lives in src/lib.zig).
     // link_libc: the library uses std.c / std.heap.c_allocator (fuzz targets,
@@ -143,29 +142,33 @@ pub fn build(b: *std.Build) void {
         "Run the blocking mobile C ABI against the native QUIC server",
     );
     run_mobile_abi_loopback.dependOn(&b.addRunArtifact(mobile_abi_loopback).step);
-    const mobile_ipv6_header: Translator = .init(translate_c, .{
-        .c_source_file = b.path("include/quicz_mobile.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const mobile_ipv6_abi_loopback = b.addExecutable(.{
-        .name = "quicz-mobile-ipv6-abi-loopback",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/mobile_ipv6_abi_loopback.zig"),
+    if (build_c_tools) {
+        const translate_c = b.lazyDependency("translate_c", .{}) orelse return;
+        const Translator = (b.lazyImport(@This(), "translate_c") orelse return).Translator;
+        const mobile_ipv6_header: Translator = .init(translate_c, .{
+            .c_source_file = b.path("include/quicz_mobile.h"),
             .target = target,
             .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quicz", .module = quicz_mod },
-                .{ .name = "quicz_mobile", .module = mobile_abi_mod },
-                .{ .name = "quicz_mobile_c", .module = mobile_ipv6_header.mod },
-            },
-        }),
-    });
-    b.step("build-mobile-ipv6-abi-loopback", "Compile native IPv6 C ABI layout and loopback checks")
-        .dependOn(&mobile_ipv6_abi_loopback.step);
-    b.step("run-mobile-ipv6-abi-loopback", "Verify native IPv6 STUN, authenticated punch, TLS and stream through the C ABI")
-        .dependOn(&b.addRunArtifact(mobile_ipv6_abi_loopback).step);
+        });
+        const mobile_ipv6_abi_loopback = b.addExecutable(.{
+            .name = "quicz-mobile-ipv6-abi-loopback",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/mobile_ipv6_abi_loopback.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "quicz", .module = quicz_mod },
+                    .{ .name = "quicz_mobile", .module = mobile_abi_mod },
+                    .{ .name = "quicz_mobile_c", .module = mobile_ipv6_header.mod },
+                },
+            }),
+        });
+        b.step("build-mobile-ipv6-abi-loopback", "Compile native IPv6 C ABI layout and loopback checks")
+            .dependOn(&mobile_ipv6_abi_loopback.step);
+        b.step("run-mobile-ipv6-abi-loopback", "Verify native IPv6 STUN, authenticated punch, TLS and stream through the C ABI")
+            .dependOn(&b.addRunArtifact(mobile_ipv6_abi_loopback).step);
+    }
 
     const mobile_deadline_regression = b.addExecutable(.{
         .name = "quicz-mobile-deadline-regression",
@@ -952,115 +955,147 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe_interop_runner_client);
 
-    // TLS C ABI adapter executable
-    const exe_tls_c_abi_adapter = b.addExecutable(.{
-        .name = "quicz-tls-c-abi-adapter",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/tls_c_abi_adapter.zig"),
+    if (build_c_tools) {
+        const translate_c = b.lazyDependency("translate_c", .{}) orelse return;
+        const Translator = (b.lazyImport(@This(), "translate_c") orelse return).Translator;
+        // TLS C ABI adapter executable
+        const exe_tls_c_abi_adapter = b.addExecutable(.{
+            .name = "quicz-tls-c-abi-adapter",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/tls_c_abi_adapter.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicz", .module = quicz_mod },
+                },
+            }),
+        });
+        const translate_tls_c_abi_adapter: Translator = .init(translate_c, .{
+            .c_source_file = b.path("examples/tls_c_abi_demo_backend.h"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicz", .module = quicz_mod },
-            },
-        }),
-    });
-    const translate_tls_c_abi_adapter: Translator = .init(translate_c, .{
-        .c_source_file = b.path("examples/tls_c_abi_demo_backend.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    exe_tls_c_abi_adapter.root_module.addImport("c", translate_tls_c_abi_adapter.mod);
-    exe_tls_c_abi_adapter.root_module.addCSourceFile(.{
-        .file = b.path("examples/tls_c_abi_demo_backend.c"),
-        .flags = &.{},
-    });
-    exe_tls_c_abi_adapter.root_module.link_libc = true;
-    b.installArtifact(exe_tls_c_abi_adapter);
+        });
+        exe_tls_c_abi_adapter.root_module.addImport("c", translate_tls_c_abi_adapter.mod);
+        exe_tls_c_abi_adapter.root_module.addCSourceFile(.{
+            .file = b.path("examples/tls_c_abi_demo_backend.c"),
+            .flags = &.{},
+        });
+        exe_tls_c_abi_adapter.root_module.link_libc = true;
+        b.installArtifact(exe_tls_c_abi_adapter);
 
-    // OpenSSL QUIC TLS API probe executable
-    const exe_tls_openssl_probe = b.addExecutable(.{
-        .name = "quicz-tls-openssl-probe",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/tls_openssl_probe.zig"),
+        // OpenSSL QUIC TLS API probe executable
+        const exe_tls_openssl_probe = b.addExecutable(.{
+            .name = "quicz-tls-openssl-probe",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/tls_openssl_probe.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        const translate_tls_openssl_probe: Translator = .init(translate_c, .{
+            .c_source_file = b.path("examples/tls_openssl_probe.h"),
             .target = target,
             .optimize = optimize,
-        }),
-    });
-    const translate_tls_openssl_probe: Translator = .init(translate_c, .{
-        .c_source_file = b.path("examples/tls_openssl_probe.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    exe_tls_openssl_probe.root_module.addImport("c", translate_tls_openssl_probe.mod);
-    exe_tls_openssl_probe.root_module.addCSourceFile(.{
-        .file = b.path("examples/tls_openssl_probe.c"),
-        .flags = &.{},
-    });
-    exe_tls_openssl_probe.root_module.link_libc = true;
-    exe_tls_openssl_probe.root_module.linkSystemLibrary("ssl", .{});
-    exe_tls_openssl_probe.root_module.linkSystemLibrary("crypto", .{});
-    // Not installed by default: requires OpenSSL 3.4+ QUIC API (probe tool).
-    // b.installArtifact(exe_tls_openssl_probe);
+        });
+        exe_tls_openssl_probe.root_module.addImport("c", translate_tls_openssl_probe.mod);
+        exe_tls_openssl_probe.root_module.addCSourceFile(.{
+            .file = b.path("examples/tls_openssl_probe.c"),
+            .flags = &.{},
+        });
+        exe_tls_openssl_probe.root_module.link_libc = true;
+        exe_tls_openssl_probe.root_module.linkSystemLibrary("ssl", .{});
+        exe_tls_openssl_probe.root_module.linkSystemLibrary("crypto", .{});
+        // Not installed by default: requires OpenSSL 3.4+ QUIC API (probe tool).
+        // b.installArtifact(exe_tls_openssl_probe);
 
-    // OpenSSL-backed TLS backend adapter executable
-    const exe_tls_openssl_backend_adapter = b.addExecutable(.{
-        .name = "quicz-tls-openssl-backend-adapter",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/tls_openssl_backend_adapter.zig"),
+        // OpenSSL-backed TLS backend adapter executable
+        const exe_tls_openssl_backend_adapter = b.addExecutable(.{
+            .name = "quicz-tls-openssl-backend-adapter",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/tls_openssl_backend_adapter.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicz", .module = quicz_mod },
+                },
+            }),
+        });
+        const translate_tls_openssl_backend_adapter: Translator = .init(translate_c, .{
+            .c_source_file = b.path("examples/tls_openssl_backend_adapter.h"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicz", .module = quicz_mod },
-            },
-        }),
-    });
-    const translate_tls_openssl_backend_adapter: Translator = .init(translate_c, .{
-        .c_source_file = b.path("examples/tls_openssl_backend_adapter.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    exe_tls_openssl_backend_adapter.root_module.addImport("c", translate_tls_openssl_backend_adapter.mod);
-    exe_tls_openssl_backend_adapter.root_module.addCSourceFile(.{
-        .file = b.path("examples/tls_openssl_backend_adapter.c"),
-        .flags = &.{},
-    });
-    exe_tls_openssl_backend_adapter.root_module.addCSourceFile(.{
-        .file = b.path("examples/tls_openssl_pair_transcript.c"),
-        .flags = &.{},
-    });
-    exe_tls_openssl_backend_adapter.root_module.link_libc = true;
-    exe_tls_openssl_backend_adapter.root_module.linkSystemLibrary("ssl", .{});
-    exe_tls_openssl_backend_adapter.root_module.linkSystemLibrary("crypto", .{});
-    // Not installed by default: requires OpenSSL 3.4+ QUIC API (probe tool).
-    // b.installArtifact(exe_tls_openssl_backend_adapter);
+        });
+        exe_tls_openssl_backend_adapter.root_module.addImport("c", translate_tls_openssl_backend_adapter.mod);
+        exe_tls_openssl_backend_adapter.root_module.addCSourceFile(.{
+            .file = b.path("examples/tls_openssl_backend_adapter.c"),
+            .flags = &.{},
+        });
+        exe_tls_openssl_backend_adapter.root_module.addCSourceFile(.{
+            .file = b.path("examples/tls_openssl_pair_transcript.c"),
+            .flags = &.{},
+        });
+        exe_tls_openssl_backend_adapter.root_module.link_libc = true;
+        exe_tls_openssl_backend_adapter.root_module.linkSystemLibrary("ssl", .{});
+        exe_tls_openssl_backend_adapter.root_module.linkSystemLibrary("crypto", .{});
+        // Not installed by default: requires OpenSSL 3.4+ QUIC API (probe tool).
+        // b.installArtifact(exe_tls_openssl_backend_adapter);
 
-    // OpenSSL client/server TLS transcript executable
-    const exe_tls_openssl_pair_transcript = b.addExecutable(.{
-        .name = "quicz-tls-openssl-pair-transcript",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/tls_openssl_pair_transcript.zig"),
+        // OpenSSL client/server TLS transcript executable
+        const exe_tls_openssl_pair_transcript = b.addExecutable(.{
+            .name = "quicz-tls-openssl-pair-transcript",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/tls_openssl_pair_transcript.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicz", .module = quicz_mod },
+                },
+            }),
+        });
+        const translate_tls_openssl_pair_transcript: Translator = .init(translate_c, .{
+            .c_source_file = b.path("examples/tls_openssl_pair_transcript.h"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicz", .module = quicz_mod },
-            },
-        }),
-    });
-    const translate_tls_openssl_pair_transcript: Translator = .init(translate_c, .{
-        .c_source_file = b.path("examples/tls_openssl_pair_transcript.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    exe_tls_openssl_pair_transcript.root_module.addImport("c", translate_tls_openssl_pair_transcript.mod);
-    exe_tls_openssl_pair_transcript.root_module.addCSourceFile(.{
-        .file = b.path("examples/tls_openssl_pair_transcript.c"),
-        .flags = &.{},
-    });
-    exe_tls_openssl_pair_transcript.root_module.link_libc = true;
-    exe_tls_openssl_pair_transcript.root_module.linkSystemLibrary("ssl", .{});
-    exe_tls_openssl_pair_transcript.root_module.linkSystemLibrary("crypto", .{});
-    // Not installed by default: requires OpenSSL 3.4+ QUIC API (probe tool).
-    // b.installArtifact(exe_tls_openssl_pair_transcript);
+        });
+        exe_tls_openssl_pair_transcript.root_module.addImport("c", translate_tls_openssl_pair_transcript.mod);
+        exe_tls_openssl_pair_transcript.root_module.addCSourceFile(.{
+            .file = b.path("examples/tls_openssl_pair_transcript.c"),
+            .flags = &.{},
+        });
+        exe_tls_openssl_pair_transcript.root_module.link_libc = true;
+        exe_tls_openssl_pair_transcript.root_module.linkSystemLibrary("ssl", .{});
+        exe_tls_openssl_pair_transcript.root_module.linkSystemLibrary("crypto", .{});
+        // Not installed by default: requires OpenSSL 3.4+ QUIC API (probe tool).
+        // b.installArtifact(exe_tls_openssl_pair_transcript);
+
+        // zig build run-tls-c-abi-adapter
+        const run_tls_c_abi_adapter = b.step("run-tls-c-abi-adapter", "Run quicz TLS C ABI adapter example");
+        const run_tls_c_abi_adapter_cmd = b.addRunArtifact(exe_tls_c_abi_adapter);
+        run_tls_c_abi_adapter.dependOn(&run_tls_c_abi_adapter_cmd.step);
+        run_tls_c_abi_adapter_cmd.step.dependOn(b.getInstallStep());
+        run_tls_c_abi_adapter_cmd.addPassthruArgs();
+
+        // zig build run-tls-openssl-probe
+        const run_tls_openssl_probe = b.step("run-tls-openssl-probe", "Run quicz OpenSSL QUIC TLS API probe");
+        const run_tls_openssl_probe_cmd = b.addRunArtifact(exe_tls_openssl_probe);
+        run_tls_openssl_probe.dependOn(&run_tls_openssl_probe_cmd.step);
+        run_tls_openssl_probe_cmd.step.dependOn(b.getInstallStep());
+        run_tls_openssl_probe_cmd.addPassthruArgs();
+
+        // zig build run-tls-openssl-backend-adapter
+        const run_tls_openssl_backend_adapter = b.step("run-tls-openssl-backend-adapter", "Run quicz OpenSSL-backed TLS backend adapter example");
+        const run_tls_openssl_backend_adapter_cmd = b.addRunArtifact(exe_tls_openssl_backend_adapter);
+        run_tls_openssl_backend_adapter.dependOn(&run_tls_openssl_backend_adapter_cmd.step);
+        run_tls_openssl_backend_adapter_cmd.step.dependOn(b.getInstallStep());
+        run_tls_openssl_backend_adapter_cmd.addPassthruArgs();
+
+        // zig build run-tls-openssl-pair-transcript
+        const run_tls_openssl_pair_transcript = b.step("run-tls-openssl-pair-transcript", "Run quicz OpenSSL client/server TLS transcript example");
+        const run_tls_openssl_pair_transcript_cmd = b.addRunArtifact(exe_tls_openssl_pair_transcript);
+        run_tls_openssl_pair_transcript.dependOn(&run_tls_openssl_pair_transcript_cmd.step);
+        run_tls_openssl_pair_transcript_cmd.step.dependOn(b.getInstallStep());
+        run_tls_openssl_pair_transcript_cmd.addPassthruArgs();
+    }
 
     // Graceful close executable
     const exe_graceful_close = b.addExecutable(.{
@@ -1726,34 +1761,6 @@ pub fn build(b: *std.Build) void {
     run_tls_backend_adapter.dependOn(&run_tls_backend_adapter_cmd.step);
     run_tls_backend_adapter_cmd.step.dependOn(b.getInstallStep());
     run_tls_backend_adapter_cmd.addPassthruArgs();
-
-    // zig build run-tls-c-abi-adapter
-    const run_tls_c_abi_adapter = b.step("run-tls-c-abi-adapter", "Run quicz TLS C ABI adapter example");
-    const run_tls_c_abi_adapter_cmd = b.addRunArtifact(exe_tls_c_abi_adapter);
-    run_tls_c_abi_adapter.dependOn(&run_tls_c_abi_adapter_cmd.step);
-    run_tls_c_abi_adapter_cmd.step.dependOn(b.getInstallStep());
-    run_tls_c_abi_adapter_cmd.addPassthruArgs();
-
-    // zig build run-tls-openssl-probe
-    const run_tls_openssl_probe = b.step("run-tls-openssl-probe", "Run quicz OpenSSL QUIC TLS API probe");
-    const run_tls_openssl_probe_cmd = b.addRunArtifact(exe_tls_openssl_probe);
-    run_tls_openssl_probe.dependOn(&run_tls_openssl_probe_cmd.step);
-    run_tls_openssl_probe_cmd.step.dependOn(b.getInstallStep());
-    run_tls_openssl_probe_cmd.addPassthruArgs();
-
-    // zig build run-tls-openssl-backend-adapter
-    const run_tls_openssl_backend_adapter = b.step("run-tls-openssl-backend-adapter", "Run quicz OpenSSL-backed TLS backend adapter example");
-    const run_tls_openssl_backend_adapter_cmd = b.addRunArtifact(exe_tls_openssl_backend_adapter);
-    run_tls_openssl_backend_adapter.dependOn(&run_tls_openssl_backend_adapter_cmd.step);
-    run_tls_openssl_backend_adapter_cmd.step.dependOn(b.getInstallStep());
-    run_tls_openssl_backend_adapter_cmd.addPassthruArgs();
-
-    // zig build run-tls-openssl-pair-transcript
-    const run_tls_openssl_pair_transcript = b.step("run-tls-openssl-pair-transcript", "Run quicz OpenSSL client/server TLS transcript example");
-    const run_tls_openssl_pair_transcript_cmd = b.addRunArtifact(exe_tls_openssl_pair_transcript);
-    run_tls_openssl_pair_transcript.dependOn(&run_tls_openssl_pair_transcript_cmd.step);
-    run_tls_openssl_pair_transcript_cmd.step.dependOn(b.getInstallStep());
-    run_tls_openssl_pair_transcript_cmd.addPassthruArgs();
 
     // zig build run-graceful-close
     const run_graceful_close = b.step("run-graceful-close", "Run quicz graceful close example");
